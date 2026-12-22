@@ -4,11 +4,13 @@ from PySide6.QtCore import QItemSelectionModel, QPoint, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QDrag, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QAbstractItemView, QListView, QListWidget, QListWidgetItem
 
+from . import renderer
 from .core import MIME_PAGES, claim_store, mime_pdf_bytes, pages_mime, parse_source
 from .theme import Colors
 
 THUMB_W, THUMB_H = 120, 156
 CELL_W, CELL_H = THUMB_W + 22, THUMB_H + 30      # the least room each thumbnail takes
+HELPER_BATCH = 6     # thumbnails asked of the helpers at a time
 
 
 def framed(pm):
@@ -78,6 +80,7 @@ class ThumbPane(QListWidget):
         self.currentRowChanged.connect(self._row_changed)
         pdoc.structure_changed.connect(self.rebuild)
         pdoc.pages_changed.connect(self.refresh)
+        renderer.service().changed.connect(self._timer.start)
         self.rebuild()
 
     def apply_colors(self, colors):
@@ -119,29 +122,65 @@ class ThumbPane(QListWidget):
         self._timer.start()
 
     def _render_some(self):
+        """Draw some of the thumbnails still to do, those in view first. The helpers draw
+        them where they can (see renderer), a few at a time so that scrolling the panel
+        soon changes which come next. A page the helpers can't draw (it was edited, or
+        there are none) is drawn here, one each time round so the window stays responsive."""
+        self._queue = {i for i in self._queue if i < self.pdoc.page_count}
         if not self._queue:
             self._timer.stop()
+            renderer.service().want(self, self.pdoc, [], priority=1)
             return
         first = self.indexAt(QPoint(5, 5)).row()
         last = self.indexAt(QPoint(self.viewport().width() - 5, self.viewport().height() - 5)).row()
         if last < 0:
             last = self.count() - 1
         visible = [i for i in self._queue if max(first, 0) <= i <= last + 4]
-        batch = sorted(visible)[:4] or sorted(self._queue)[:4]
         dpr = self.devicePixelRatioF()
-        for i in batch:
-            self._queue.discard(i)
-            if i >= self.pdoc.page_count:
-                continue
-            page = self.pdoc.doc[i]
-            z = min(THUMB_W / page.rect.width, THUMB_H / page.rect.height) * dpr
-            claim_store(self.pdoc.doc)
-            pix = page.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
-            pm = QPixmap.fromImage(QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy())
-            pm.setDevicePixelRatio(dpr)
-            pm = framed(pm)
-            self._cache[self.pdoc.key(i)] = pm
-            self.item(i).setIcon(thumb_icon(pm))
+        service = renderer.service()
+        requests, here = [], None
+        for i in sorted(visible) + sorted(self._queue.difference(visible)):
+            key = self.pdoc.key(i)
+            state = service.state(self.pdoc, key)
+            if state == "ready":
+                if len(requests) < HELPER_BATCH:
+                    requests.append((key, self._scale(i, dpr), (key, dpr)))
+            elif state == "no":
+                here = i
+                break
+            if len(requests) >= HELPER_BATCH:
+                break
+        service.want(self, self.pdoc, requests, priority=1)
+        if here is None:
+            self._timer.stop()        # until a helper answers, or says what it can draw has changed
+            return
+        self._queue.discard(here)
+        claim_store(self.pdoc.doc)
+        z = self._scale(here, dpr)
+        pix = self.pdoc.doc[here].get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
+        img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
+        self._show(here, self.pdoc.key(here), img, dpr)
+
+    def _scale(self, i, dpr):
+        r = self.pdoc.doc[i].rect
+        return min(THUMB_W / r.width, THUMB_H / r.height) * dpr
+
+    def _show(self, i, key, image, dpr):
+        pm = QPixmap.fromImage(image)
+        pm.setDevicePixelRatio(dpr)
+        pm = framed(pm)
+        self._cache[key] = pm
+        self.item(i).setIcon(thumb_icon(pm))
+
+    def render_done(self, token, image):
+        """A helper has drawn a thumbnail (image is None if it couldn't)."""
+        key, dpr = token
+        if image is not None:
+            for i in list(self._queue):
+                if i < self.pdoc.page_count and self.pdoc.key(i) == key:
+                    self._queue.discard(i)
+                    self._show(i, key, image, dpr)
+        self._timer.start()
 
     # --- selection / sync with page view --------------------------------------
     def selected_pages(self):

@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QFileDia
                                QProgressDialog, QSizePolicy, QSplitter, QStyle, QTabBar, QTabWidget,
                                QToolBar, QToolButton, QVBoxLayout, QWidget)
 
-from . import dialogs, labels, printing, updates
+from . import dialogs, labels, printing, renderer, updates
 from .core import (MIME_PAGES, MIME_TAB, REDACT_STYLES, PdfDocument, claim_store, is_image, load_any, mark_redaction, mime_pdf_bytes,
                    pages_mime)
 from .pageview import HIGHLIGHT_COLORS, PageView
@@ -1602,6 +1602,7 @@ class MainWindow(QMainWindow):
         if tab.pdoc.path:
             dialogs.remember_view(tab.pdoc.path, tab.view.zoom, tab.view.fit, tab.view.current_page)
         self.detach_tab(tab)
+        renderer.service().release(tab.pdoc)
         tab.pdoc.doc.close()
         tab.deleteLater()
         return True

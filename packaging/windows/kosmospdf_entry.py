@@ -13,6 +13,12 @@ import traceback
 
 multiprocessing.freeze_support()
 
+# A helper that draws pages for the app (see kosmospdf.renderer). Before the self-test
+# below, whose settings a helper started by the test run inherits.
+if "--render-worker" in sys.argv[1:]:
+    from kosmospdf.renderworker import main as worker_main
+    sys.exit(worker_main())
+
 test = os.environ.get("KOSMOSPDF_SELFTEST")
 if test:
     log = open(os.environ.get("KOSMOSPDF_SELFTEST_LOG") or (test + ".log"), "w", encoding="utf-8", buffering=1)

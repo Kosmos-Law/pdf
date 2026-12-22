@@ -11,7 +11,7 @@ from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetricsF, QGuiApplicatio
                            QTextBlockFormat, QTextCursor)
 from PySide6.QtWidgets import QApplication, QFrame, QMenu, QScrollArea, QTextEdit, QToolButton, QWidget
 
-from . import labels
+from . import labels, renderer
 from .core import MIME_PAGES, claim_store, mark_redaction, mime_pdf_bytes, parse_da_fontsize
 from .theme import NOTE_MENU_ICON, Colors, draw_page_shadow, lucide
 
@@ -22,6 +22,7 @@ FIND_OUTLINE = QColor(176, 132, 0)
 REDACT_WASH = QColor(168, 74, 92, 52)      # over marked areas: mauve, as the redaction bar, and see-through
 REDACT_EDGE = QColor(168, 74, 92, 170)     # the box being drawn around an area
 CACHE_PAGES = 24
+AHEAD = 2             # pages beyond the ones in view that are drawn in readiness
 # The zoom steps for the scroll wheel and Zoom In/Out, as in browsers: round numbers, about 10% apart
 # near 100% and wider further out. From a zoom between steps (after Fit Width, say) the next one is used.
 ZOOM_LEVELS = (0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
@@ -497,6 +498,9 @@ class PageView(QScrollArea):
         self._sizes = []              # (w, h) per page in points, as last laid out
         self._pages_width = 0         # the width the pages need at this zoom, margins included
         self._cache = OrderedDict()   # (key, zoom, dpr) -> QPixmap
+        self._newest = {}             # page key -> the key in _cache of that page as last drawn
+        self._heading = 1             # the way the document was last scrolled: 1 down, -1 up
+        self._scrolled_to = 0
         self._chars = {}              # pdoc.key(i) -> chars
         self._current = 0
 
@@ -657,6 +661,9 @@ class PageView(QScrollArea):
 
     # --- navigation ---------------------------------------------------------
     def _scrolled(self, value):
+        if value != self._scrolled_to:
+            self._heading = 1 if value > self._scrolled_to else -1
+            self._scrolled_to = value
         mid = value + self.viewport().height() // 3
         for i, r in enumerate(self.page_rects):
             if r.bottom() + MARGIN >= mid:
@@ -722,22 +729,77 @@ class PageView(QScrollArea):
         return self._chars[k]
 
     # --- painting -----------------------------------------------------------
+    def _render_key(self, i):
+        return (self.pdoc.key(i), round(self.zoom, 4), self.devicePixelRatioF())
+
+    def _keep(self, k, pm):
+        self._cache[k] = pm
+        self._newest[k[0]] = k
+        while len(self._cache) > CACHE_PAGES:
+            old, _ = self._cache.popitem(last=False)
+            if self._newest.get(old[0]) == old:
+                del self._newest[old[0]]
+
     def render(self, i):
-        dpr = self.devicePixelRatioF()
-        k = (self.pdoc.key(i), round(self.zoom, 4), dpr)
+        """Page i as it is now, at this zoom, drawn here and now if it isn't in the cache."""
+        k = self._render_key(i)
         pm = self._cache.get(k)
         if pm is None:
             claim_store(self.pdoc.doc)
-            pix = self.pdoc.doc[i].get_pixmap(matrix=fitz.Matrix(self.zoom * dpr, self.zoom * dpr), alpha=False)
+            pix = self.pdoc.doc[i].get_pixmap(matrix=fitz.Matrix(self.zoom * k[2], self.zoom * k[2]), alpha=False)
             img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
             pm = QPixmap.fromImage(img)
-            pm.setDevicePixelRatio(dpr)
-            self._cache[k] = pm
-            while len(self._cache) > CACHE_PAGES:
-                self._cache.popitem(last=False)
+            pm.setDevicePixelRatio(k[2])
+            self._keep(k, pm)
         else:
             self._cache.move_to_end(k)
         return pm
+
+    def picture(self, i):
+        """What to paint for page i without holding up the window: (pixmap, True) when the
+        page is in the cache, or has to be drawn here (it was edited, or there are no
+        helpers); else (stand-in, False) while a helper draws it (see renderer), the
+        stand-in being the page as last drawn at another zoom, or None."""
+        k = self._render_key(i)
+        pm = self._cache.get(k)
+        if pm is not None:
+            self._cache.move_to_end(k)
+            return pm, True
+        if renderer.service().state(self.pdoc, k[0]) != "ready":
+            return self.render(i), True
+        return self._cache.get(self._newest.get(k[0])), False
+
+    def _visible_pages(self):
+        top = self.verticalScrollBar().value()
+        bottom = top + self.viewport().height()
+        return [i for i, r in enumerate(self.page_rects) if r.bottom() >= top and r.top() <= bottom]
+
+    def _ask_for_pages(self):
+        """Have the helpers draw the pages in view that aren't in the cache, then the next
+        ones in the direction of scrolling, so those are ready before they are reached."""
+        service = renderer.service()
+        visible = self._visible_pages()
+        requests = []
+        if visible:
+            after = list(range(visible[-1] + 1, min(visible[-1] + 1 + AHEAD, len(self.page_rects))))
+            before = list(range(visible[0] - 1, max(visible[0] - 1 - AHEAD, -1), -1))
+            further = after + before[:1] if self._heading >= 0 else before + after[:1]
+            scale = self.zoom * self.devicePixelRatioF()
+            for i in visible + further:
+                k = self._render_key(i)
+                if k not in self._cache and service.state(self.pdoc, k[0]) == "ready":
+                    requests.append((k[0], scale, k))
+        service.want(self, self.pdoc, requests)
+
+    def render_done(self, k, image):
+        """A helper has drawn a page (image is None if it couldn't: paint looks again)."""
+        if image is not None:
+            pm = QPixmap.fromImage(image)
+            pm.setDevicePixelRatio(k[2])
+            self._keep(k, pm)
+        for i in self._visible_pages():
+            if image is None or self.pdoc.key(i) == k[0]:
+                self.canvas.update(self.page_rects[i])
 
     def paint(self, p, clip):
         p.fillRect(clip, self.colors.pages)
@@ -746,7 +808,14 @@ class PageView(QScrollArea):
             if r.bottom() < clip.top() or r.top() > clip.bottom():
                 continue
             draw_page_shadow(p, r, self.colors)
-            p.drawPixmap(r.topLeft(), self.render(i))
+            pm, sharp = self.picture(i)
+            if sharp:
+                p.drawPixmap(r.topLeft(), pm)
+            elif pm is not None:
+                p.setRenderHint(QPainter.SmoothPixmapTransform)
+                p.drawPixmap(r, pm)
+            else:
+                p.fillRect(r, Qt.white)
             self.paint_overlays(p, i)
         if self._rubber:
             p.setPen(QPen(REDACT_EDGE, 1, Qt.DashLine))
@@ -758,6 +827,7 @@ class PageView(QScrollArea):
             p.drawPixmap(self._ghost[1].topLeft(), self.ghost_pixmap())
             p.setOpacity(1.0)
         p.end()
+        self._ask_for_pages()
 
     def paint_overlays(self, p, i):
         page = self.pdoc.doc[i]

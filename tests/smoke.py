@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMenu, QMessag
 
 if not os.environ.get("KOSMOSPDF_TEST_INSTALLED"):   # set when testing an installed build (e.g. the Flatpak)
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from kosmospdf import dialogs, window  # noqa: E402
+from kosmospdf import dialogs, renderer, window  # noqa: E402
 from kosmospdf.core import PdfDocument, pages_mime  # noqa: E402
 
 OUT = sys.argv[1]
@@ -76,6 +76,7 @@ def mouse(w, kind, pos, buttons=Qt.LeftButton):
 def pump(n=20):
     for _ in range(n):
         app.processEvents()
+    renderer.service().wait_idle()      # pages and thumbnails are drawn by helper processes: wait for those too
 
 
 def settle(ms=400):
@@ -2314,6 +2315,60 @@ for _tab in (_dark_tab, _white_tab):
 w.tabs.setCurrentWidget(t)
 pump(200)
 w.grab().save(os.path.join(OUT, "04-final.png"))
+
+# --- pages are drawn by helper processes, so scrolling never waits for one ----------------------------------------
+# (see kosmospdf.renderer). With KOSMOSPDF_RENDER_WORKERS=0 there are none, and nothing to check.
+_svc, _v = renderer.service(), t.view
+if renderer.WORKERS:
+    _drawn = []
+    _done = _v.render_done
+    _v.render_done = lambda k, image: (_drawn.append((k, image is not None)), _done(k, image))
+    _v.go_to_page(0); pump()
+    _v._cache.clear(); _v._newest.clear()
+    _k = _v._render_key(0)
+    _state = _svc.state(_v.pdoc, _k[0])
+    _v.canvas.repaint()
+    _standin = _v.picture(0)
+    pump()
+    _theirs = _v._cache[_k].toImage() if _k in _v._cache else None
+    _v._cache.clear()
+    _ours = _v.render(0).toImage()
+    check("a page not yet drawn is painted blank and handed to a helper, without drawing it in the window's process",
+          _state == "ready" and _standin == (None, False) and (_k, True) in _drawn, f"{_state} {_standin} {_drawn[:3]}")
+    check("the helper's page is the same, pixel for pixel, as one drawn in the window's process",
+          _theirs is not None and _theirs.size() == _ours.size()
+          and _theirs.convertToFormat(_ours.format()) == _ours)
+    _ahead = [i for i in range(_v.pdoc.page_count) if _v._render_key(i) in _v._cache or (_v._render_key(i), True) in _drawn]
+    check("the pages after the ones in view are drawn in readiness",
+          len(_ahead) > len(_v._visible_pages()) or len(_ahead) == _v.pdoc.page_count, f"{_ahead} {_v._visible_pages()}")
+    _v.set_zoom(_v.zoom * 1.5)
+    _pm, _sharp = _v.picture(0)
+    check("after zooming, the page as it was stands in until it is drawn at the new size",
+          not _sharp and _pm is not None and _pm.width() < _v.page_rects[0].width() * _v.devicePixelRatioF())
+    pump()
+    check("and is then sharp", _v.picture(0)[1] and _v._render_key(0) in _v._cache)
+    # An edited page is drawn here, at once: the helpers' copy of it is out of date.
+    _was = len(_drawn)
+    _v.pdoc.checkpoint()
+    _v.pdoc.doc[0].add_highlight_annot(fitz.Rect(72, 72, 200, 90))
+    _v.pdoc.edited([0])
+    _k = _v._render_key(0)
+    _pm, _sharp = _v.picture(0)
+    check("an edited page is drawn in the window's process at once, never from the helpers' older copy",
+          _sharp and _svc.state(_v.pdoc, _k[0]) == "no" and _k in _v._cache and len(_drawn) == _was)
+    _v.pdoc.undo(); pump()
+    _k = _v._render_key(0)
+    check("after an undo the helpers are sent the document as it now is", _svc.state(_v.pdoc, _k[0]) == "ready")
+    _th = t.thumbs
+    check("and every thumbnail has been drawn", not _th._queue and all(_th.pdoc.key(i) in _th._cache
+                                                                             for i in range(_th.pdoc.page_count)))
+    # Without the helpers (they couldn't start, or died), everything is drawn as before.
+    _svc.shutdown(); pump()
+    _v._cache.clear(); _v._newest.clear()
+    _v.canvas.repaint()
+    check("with the helpers gone, pages are drawn in the window's process",
+          _svc.state(_v.pdoc, _k[0]) == "no" and _v.picture(0)[1] and _k in _v._cache and not _svc.busy())
+    _v.render_done = _done
 for win in list(window.WINDOWS):
     for tab in win.doc_tabs():
         tab.pdoc.modified = False
