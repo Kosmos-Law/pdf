@@ -41,7 +41,7 @@
   <releases>
     <release version="0.6.1" date="2026-12-22">
       <description>
-        <p>With two scanned documents open in tabs, a page of one could be drawn in the other's colours: black or dark grey, with the text barely showing. Each page is now drawn in its own file's colours. The files themselves were never affected.</p>
+        <p>With two scanned documents open in tabs, a page of one could be drawn in the other's colours: black or dark grey, with the text barely showing. Each page is now drawn in its own file's colours.</p>
         <p>Ctrl+Home goes to the top of the document and Ctrl+End to the bottom; both are in the View menu as well.</p>
       </description>
     </release>
