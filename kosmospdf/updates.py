@@ -2,17 +2,22 @@
 
 Inside the Flatpak the app has no network access of its own, so it asks Flatpak, through
 its portal, to look for a newer version and install it. Anywhere else it reads the number
-of the latest release from GitHub and offers the download. Either way nothing happens
-until the user asks, and nothing is sent but the request itself."""
+of the latest release from GitHub and offers the download. Nothing is sent but the
+request itself.
+
+Inside the Flatpak the same request is also made without being asked, once a day (see
+QuietUpdate), unless that is turned off in Preferences: a new version is installed in the
+background and a note says to close and reopen the app."""
 import json
 import os
 import sys
 import threading
+import time
 import urllib.request
 
-from PySide6.QtCore import QObject, Qt, QUrl, Signal, Slot, SLOT
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal, Slot, SLOT
 from PySide6.QtGui import QDesktopServices, QGuiApplication
-from PySide6.QtWidgets import QMessageBox, QProgressDialog
+from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox, QProgressDialog
 
 from . import __version__
 
@@ -123,6 +128,77 @@ def superseded():
     """True when a newer version was installed while this one was running (Flatpak marks
     the running copy), so that all it takes is starting the app again."""
     return os.path.exists("/app/.updated")
+
+
+QUIET_EVERY = 24 * 3600     # seconds between the unasked requests
+AUTOMATIC, LAST_QUIET = "updates/automatic", "updates/last_quiet"
+
+
+def automatic():
+    """Whether the app keeps itself up to date without being asked (Preferences)."""
+    from .dialogs import settings
+    return settings().value(AUTOMATIC, True, type=bool)
+
+
+def quiet_due(now=None):
+    from .dialogs import settings
+    if not FLATPAK_ID or QDBusMessage is None or not automatic():
+        return False
+    try:
+        last = float(settings().value(LAST_QUIET, 0) or 0)
+    except (TypeError, ValueError):
+        last = 0
+    now = time.time() if now is None else now
+    return not 0 <= now - last < QUIET_EVERY
+
+
+class QuietUpdate(QObject):
+    """Keeps the Flatpak up to date without being asked: shortly after the app starts, and
+    then once a day while it stays open, Flatpak is asked to update it, as Check for Updates
+    asks. Nothing shows unless a new version was installed; then one note, which doesn't
+    hold up the work, says to close and reopen the app."""
+    FIRST, AGAIN = 8000, 3600 * 1000        # ms: after the start; between looks at whether a day has passed
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.worker = None
+        self.told = False
+        self.box = None
+        self.timer = QTimer(self, interval=self.AGAIN)
+        self.timer.timeout.connect(self.look)
+        self.timer.start()
+        QTimer.singleShot(self.FIRST, self.look)
+
+    @staticmethod
+    def window():
+        active = QApplication.activeWindow()
+        if isinstance(active, QMainWindow):
+            return active
+        return next((w for w in QApplication.topLevelWidgets() if isinstance(w, QMainWindow) and w.isVisible()), None)
+
+    def look(self):
+        from .dialogs import settings
+        if self.worker is not None or self.told or not quiet_due():
+            return
+        settings().setValue(LAST_QUIET, time.time())
+        win = self.window()
+        x11 = win is not None and QGuiApplication.platformName() == "xcb"
+        self.worker = FlatpakUpdate(self)
+        self.worker.done.connect(self.done)
+        self.worker.start(f"x11:{int(win.winId()):x}" if x11 else "")
+
+    def done(self, outcome, detail):
+        worker, self.worker = self.worker, None
+        if worker is not None:
+            worker.deleteLater()
+        if outcome == "updated" or (outcome == "current" and superseded()):
+            self.told = True        # once is enough: nothing more can be done until the app is reopened
+            self.box = QMessageBox(QMessageBox.Information, "Kosmos PDF",
+                                   "A new version of Kosmos PDF has been installed.\n\nClose it and open it again to use "
+                                   "the new version; there is no hurry.\n\n(Preferences has the switch for automatic updates.)",
+                                   QMessageBox.Ok, self.window())
+            self.box.setWindowModality(Qt.NonModal)
+            self.box.show()
 
 
 class Check(QObject):

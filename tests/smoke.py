@@ -2249,6 +2249,46 @@ try:
     job.worker.done.emit("updated", "")
     check("Cancel calls the update off, and a late answer is ignored", job.worker.stopped and job.finished and not said,
           str(said))
+
+    # Without being asked: once a day inside the Flatpak, unless turned off in Preferences.
+    from kosmospdf.dialogs import settings as _us, PreferencesDialog as _UPrefs
+    _real_dbus = updates.QDBusMessage
+    updates.QDBusMessage = updates.QDBusMessage or object
+    _us().remove(updates.LAST_QUIET); _us().remove(updates.AUTOMATIC)
+    _now = updates.time.time()
+    _due0 = updates.quiet_due(_now)
+    quiet = updates.QuietUpdate(w); quiet.timer.stop()
+    del said[:]
+    quiet.look()
+    _first = quiet.worker
+    quiet.look()
+    check("inside the Flatpak the app asks for an update by itself, once, and notes when",
+          _due0 and isinstance(_first, FakeFlatpak) and quiet.worker is _first and not updates.quiet_due()
+          and updates.quiet_due(_now + updates.QUIET_EVERY + 60) and abs(float(_us().value(updates.LAST_QUIET)) - _now) < 60)
+    _first.done.emit("current", "")
+    check("when there is nothing newer it says nothing", quiet.worker is None and quiet.box is None and not said)
+    _us().remove(updates.LAST_QUIET)
+    quiet.look(); quiet.worker.done.emit("failed", "no route to host")
+    check("nor when the request fails", quiet.box is None and not said and not quiet.told)
+    _us().remove(updates.LAST_QUIET)
+    quiet.look(); quiet.worker.done.emit("updated", ""); pump()
+    _box = quiet.box
+    check("when a new version was installed, a note that doesn't hold up the work says to close and reopen",
+          _box is not None and _box.isVisible() and not _box.isModal() and "has been installed" in _box.text()
+          and "open it again" in _box.text() and not said, str(said))
+    _us().remove(updates.LAST_QUIET)
+    quiet.look()
+    check("and it doesn't ask again in that run", quiet.worker is None)
+    _box.close(); quiet.told = False
+    _prefs = _UPrefs(w); _shown = not _prefs.auto_update.isHidden() and _prefs.auto_update.isChecked()
+    _prefs.auto_update.setChecked(False); _prefs.accept()
+    quiet.look()
+    check("Preferences turns automatic updates off", _shown and not updates.automatic() and not updates.quiet_due() and quiet.worker is None)
+    updates.FLATPAK_ID = None
+    _prefs = _UPrefs(w); _hidden = _prefs.auto_update.isHidden(); _prefs.reject()
+    _us().remove(updates.AUTOMATIC)
+    check("outside the Flatpak there is no such switch, and nothing is asked", _hidden and not updates.quiet_due())
+    quiet.deleteLater(); updates.QDBusMessage = _real_dbus
 finally:
     QMessageBox.exec, QDesktopServices.openUrl = real_box_exec, real_open_url
     updates.latest_release, updates.FlatpakUpdate, updates.FLATPAK_ID, updates.superseded = (

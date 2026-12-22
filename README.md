@@ -25,8 +25,10 @@ the later fixes. The packaging stays in `packaging/windows`, and its build
 (`.github/workflows/windows.yml`) now runs only when started by hand.
 
 **Updating:** Check for Updates, at the foot of the menu. The Flatpak installs the new version itself
-(Flatpak asks your leave the first time). The
-app looks for updates only when asked.
+(Flatpak asks your leave the first time). The Flatpak also does this by itself once a day,
+in the background, and says to close and reopen the app when a new version has been
+installed; Preferences has the switch to turn that off. Installed from source, the app
+looks for updates only when asked.
 
 **Linux, from source**, on Debian, Ubuntu, Linux Mint and the like (or download the ZIP
 from GitHub instead of cloning):

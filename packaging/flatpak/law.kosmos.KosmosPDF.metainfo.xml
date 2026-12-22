@@ -39,6 +39,11 @@
     <color type="primary" scheme_preference="dark">#2e3440</color>
   </branding>
   <releases>
+    <release version="0.6.4" date="2026-12-22">
+      <description>
+        <p>Kosmos PDF now keeps itself up to date. Once a day it asks Flatpak for a newer version and installs it in the background (Flatpak asks your leave the first time); when one has been installed, a note says to close and reopen the app. Nothing else is sent, and the app still has no access to the network of its own. Preferences has the switch to turn this off; Check for Updates works as before.</p>
+      </description>
+    </release>
     <release version="0.6.3" date="2026-12-22">
       <description>
         <p>Fixes from a review of the whole app.</p>

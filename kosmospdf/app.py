@@ -418,6 +418,9 @@ def main():
     win = MainWindow()
     win.show()
     win.open_when_shown(files)
+    if FLATPAK_ID and not os.environ.get("KOSMOSPDF_SETTINGS_DIR") and not os.environ.get("KOSMOSPDF_SELFTEST"):
+        from . import updates
+        app.quiet_update = updates.QuietUpdate(app)     # keeps the Flatpak up to date (not in a test run)
     return app.exec()
 
 

@@ -788,6 +788,13 @@ class PreferencesDialog(QDialog):
         self.remember.setChecked(remembers_views())
         self.remember.setToolTip("A file you have had open before comes back as you left it;\n"
                                  "the zoom above is for files opened for the first time.")
+        from . import updates
+        self.auto_update = QCheckBox("Install &updates automatically")
+        self.auto_update.setChecked(updates.automatic())
+        self.auto_update.setToolTip("Once a day, Kosmos PDF asks Flatpak for a newer version and installs it in the\n"
+                                    "background, then says to close and reopen the app. Nothing else is sent.\n"
+                                    "Check for Updates, at the foot of the menu, works either way.")
+        self.auto_update.setVisible(bool(updates.FLATPAK_ID))      # only the Flatpak can update itself
         self.zoom.editTextChanged.connect(self._update)
         self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.buttons.accepted.connect(self.accept)
@@ -799,6 +806,7 @@ class PreferencesDialog(QDialog):
         lay.addLayout(form)
         lay.addWidget(self.remember)
         lay.addWidget(QLabel("Files that are already open keep the zoom they have."))
+        lay.addWidget(self.auto_update)
         lay.addWidget(self._toolbar_group())
         lay.addWidget(self.buttons)
 
@@ -971,6 +979,9 @@ class PreferencesDialog(QDialog):
         settings().setValue("view/default_zoom", zoom_text(*choice))
         settings().setValue("tools/open_with", self.tool.currentData())
         settings().setValue("view/remember", self.remember.isChecked())
+        from . import updates
+        if updates.FLATPAK_ID:
+            settings().setValue(updates.AUTOMATIC, self.auto_update.isChecked())
         if not self.remember.isChecked():
             forget_views()      # nothing kept that the user has said not to keep
         super().accept()
