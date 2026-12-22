@@ -39,6 +39,14 @@
     <color type="primary" scheme_preference="dark">#2e3440</color>
   </branding>
   <releases>
+    <release version="0.6.3" date="2026-12-22">
+      <description>
+        <p>Redacted copies. A filled-in form field, a mark or signature drawn in ink, a stamp or a comment under a redaction mark is now removed with the rest; these used to stay in the copy and show on top of the box. A drawing that lies mostly under a mark is removed whole, where it runs past the mark too. Redacting a word no longer takes text from the lines above and below it. On a page that is both rotated and cropped, the box is drawn where the redacted text was. OCR on a document with marks not yet applied offers the redacted copy first, as PDF/A and Flatten do.</p>
+        <p>Saving. A file opened with a password is saved protected by that password; it was being saved without one. A note still being typed is part of the save. After a save, Delete removes the annotation that was selected. Moving pages keeps the document's attachments and page labels. Save asks before replacing a file that another program has changed since it was opened, and Save As does not write over a file that is open in another tab.</p>
+        <p>Pages drawn in the background (new in 0.6.2). Closing a tab while its thumbnails were being drawn could leave the next tab's page blank; a very large page at high zoom was never drawn; and with many small pages in view at once, pages were drawn over and over. All three are fixed.</p>
+        <p>Also: opening several PDFs at once starts one copy of the app; after deleting pages, the pages that took their place are not left selected; with the page panel hidden, page commands act on the page in view; and labelling files in place puts every file back if one of them can't be replaced.</p>
+      </description>
+    </release>
     <release version="0.6.2" date="2026-12-22">
       <description>
         <p>Scrolling through a scanned document no longer halts as each page comes into view. Pages and thumbnails are now drawn in the background, and the next pages are drawn before they are reached. A page that isn't ready yet shows blank for a moment.</p>
