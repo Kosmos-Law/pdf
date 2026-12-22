@@ -24,6 +24,11 @@ RADIUS = 8              # of a panel's corners
 LINGER = 180            # ms the pointer rests on a row before the subpanel follows it
 
 
+def shown(text):
+    """A command's text as its row shows it: "&&" is an ampersand, a lone "&" marks a key."""
+    return text.replace("&&", "\0").replace("&", "").replace("\0", "&")
+
+
 class Row(QAbstractButton):
     """A command, or (with `section`) the row that opens a section's subpanel. `plain`
     rows show no icon: those of the panel itself, whose sections have none."""
@@ -53,7 +58,7 @@ class Row(QAbstractButton):
             self.rows.set_current(None)
 
     def label(self):
-        return self.section if self.section else self.action.text().replace("&&", "\0").replace("&", "").replace("\0", "&")
+        return self.section if self.section else shown(self.action.text())
 
     def sizeHint(self):
         return QSize(WIDTH - 20, self.height())
@@ -335,7 +340,7 @@ class MenuPanel(Panel):
         items = []
         if words:
             for act, title in self.commands():
-                text = act.text().replace("&", "").lower()
+                text = shown(act.text()).lower()
                 if all(w in text or w in title.lower() for w in words):
                     items.append(self.row(self.list, act, title))
             if not items:

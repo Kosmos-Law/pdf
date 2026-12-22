@@ -12,6 +12,8 @@
 #   kosmospdf.svg            icon referenced by the two files above
 #   kosmicpdf.flatpakref     the same as kosmospdf.flatpakref, under the app's former
 #                            name, so links to it from before the rename still work
+#   kosmospdf.tested         the version and git commit of the build, written only once it
+#                            has passed the tests; flatpak_deploy.sh refuses to run without it
 #
 # Each run adds a new build to the existing repository, so users who installed
 # from the .flatpakref get it as an update. Bump __version__ and add a <release>
@@ -46,6 +48,9 @@ key="$(cat "$keydir/key-id")"
 export GNUPGHOME="$keydir/gnupg"
 site="$cache/site"
 mkdir -p "$site"
+# From here until the tests at the end pass, what is in the site folder must not be deployed.
+rm -f "$site/kosmospdf.tested"
+commit="$(git -C "$root" describe --always --dirty --abbrev=40 --exclude='*' 2>/dev/null || echo unknown)"
 
 # Build tools (the SDK) live in a private Flatpak installation, so building
 # doesn't add runtimes to the user's own installation.
@@ -126,6 +131,11 @@ if ! FLATPAK_USER_DIR="$test_inst" nice -n 19 flatpak run --env=QT_QPA_PLATFORM=
     exit 1
 fi
 tail -1 "$cache/test-results.log"
+# The version comes from the installed build itself: these sources may have moved on since.
+version="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' \
+    "$test_inst/app/$app/current/active/files/share/kosmospdf/kosmospdf/__init__.py")"
+[ -n "$version" ] || { echo "Can't tell the version of the build that was tested. Do not upload."; exit 1; }
+printf 'version=%s\ncommit=%s\n' "$version" "$commit" > "$site/kosmospdf.tested"
 rm -rf "$test_inst"
 
 echo "==> Built and tested. Next: tools/flatpak_deploy.sh dev, try it, then tools/flatpak_deploy.sh production"

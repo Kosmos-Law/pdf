@@ -157,6 +157,10 @@ jobs:
         run: |
           $v = "${{ steps.version.outputs.version }}"
           python tools/release_notes.py $v > release-notes.md
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::error::No release notes for $v in the Flatpak metainfo (tools/release_notes.py)"
+            exit 1
+          }
           # An unversioned copy, so https://github.com/Kosmos-Law/pdf/releases/latest/download/KosmosPDF-Setup.exe always fetches the newest.
           Copy-Item "dist\KosmosPDF-Setup-$v.exe" dist\KosmosPDF-Setup.exe
           # And under the app's former name (Kosmic PDF), so links made before the rename still work.

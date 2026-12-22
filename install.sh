@@ -93,7 +93,9 @@ else
         read -r answer || answer=n
     fi
     case "$answer" in
-        [Yy]*) sudo apt-get install -y $packages ;;
+        [Yy]*) sudo apt-get install -y $packages \
+                   || { say "The OCR tools could not be installed. Everything else works; to try again later, run:"
+                        say "    sudo apt install $packages"; } ;;
         *) say "Skipped. Everything else works; for OCR and PDF/A later, run:"
            say "    sudo apt install $packages" ;;
     esac
@@ -132,8 +134,12 @@ for s in $sizes; do
 done
 install -Dm644 "$here/kosmospdf/icons/app/$id.svg" "$icons/scalable/apps/$id.svg"
 mkdir -p "$apps"
-# The committed .desktop file is machine-neutral; point Exec at this folder.
-sed -e "s|^Exec=.*|Exec=$here/kosmospdf.sh$flag %F|" -e "s|^Name=.*|Name=$label|" -e "s|^Icon=.*|Icon=$id|" \
+# The committed .desktop file is machine-neutral; point Exec at this folder. The path goes in
+# quotes, as it may hold spaces. Inside them a Menu entry wants a backslash before " ` $ and \,
+# with every backslash itself doubled, and % doubled; sed then needs \ & and | escaped.
+exec_path="$(printf '%s' "$here/kosmospdf.sh" \
+    | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g' -e 's/[\\&|]/\\&/g')"
+sed -e "s|^Exec=.*|Exec=\"$exec_path\"$flag %F|" -e "s|^Name=.*|Name=$label|" -e "s|^Icon=.*|Icon=$id|" \
     "$here/kosmospdf.desktop" > "$apps/$id.desktop"
 refresh_menus
 mkdir -p "$bin"

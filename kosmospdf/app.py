@@ -13,6 +13,7 @@ import secrets
 import socket
 import sys
 import tempfile
+import threading
 import time
 import types
 
@@ -82,13 +83,14 @@ def send_to_running(files, token=None):
         return False
     with s:
         try:
+            # A copy is there, so give it time: one long PyMuPDF call (saving a big file, say)
+            # stops all of its threads, the one that reads this included.
+            s.settimeout(10)
             s.sendall(json.dumps({"files": files, "token": token, "secret": secret}).encode())
             if WINDOWS:
                 # The port in the note may have been reused by another program since the copy
-                # that wrote it died: only Kosmos PDF answers "ok" (once its event loop gets
-                # round to it, so this waits longer than the connection did).
+                # that wrote it died: only Kosmos PDF answers "ok".
                 s.shutdown(socket.SHUT_WR)
-                s.settimeout(5)
                 return s.recv(2) == b"ok"
             return True
         except OSError:
@@ -170,12 +172,24 @@ class LaunchLock:
 
 
 class InstanceServer:
-    """Listens for later launches and opens the files they pass on."""
+    """Listens for later launches and opens the files they pass on. A thread of its own takes
+    the messages, so that a launch gets its answer while the window is busy (it would otherwise
+    give up and become a second copy); on_files is then called in the main thread."""
 
     def __init__(self, on_files):
-        from PySide6.QtCore import QSocketNotifier
-        self.on_files = on_files
+        from PySide6.QtCore import QCoreApplication, QObject, Qt, Signal, Slot
+
+        class Relay(QObject):
+            received = Signal(object, object)
+
+            @Slot(object, object)
+            def deliver(self, files, token):
+                on_files(files, token)
+
+        self.relay = Relay()            # belongs to this, the main thread, so deliver() runs here
+        self.relay.received.connect(self.relay.deliver, Qt.QueuedConnection)
         self.secret = None
+        self.closed = False
         os.makedirs(os.path.dirname(SOCKET_PATH), exist_ok=True)
         if WINDOWS:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -192,16 +206,33 @@ class InstanceServer:
                 pass
             self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self.sock.bind(SOCKET_PATH)
-        self.sock.listen(8)
-        self.sock.setblocking(False)
-        self.notifier = QSocketNotifier(self.sock.fileno(), QSocketNotifier.Read)
-        self.notifier.activated.connect(self._accept)
+        self.sock.listen(128)
+        # Once the app is quitting nothing would open the files, so later launches must not be
+        # told "ok": with the socket closed they find no running copy and start up themselves.
+        QCoreApplication.instance().aboutToQuit.connect(self.close)
+        threading.Thread(target=self._listen, name="launches", daemon=True).start()
 
-    def _accept(self):
+    def close(self):
+        self.closed = True
         try:
-            conn, _ = self.sock.accept()
-        except BlockingIOError:
-            return
+            self.sock.shutdown(socket.SHUT_RDWR)    # wakes the thread waiting in accept() on Linux
+        except OSError:                             # (on Windows closing does, and this isn't allowed)
+            pass
+        self.sock.close()
+
+    def _listen(self):
+        while not self.closed:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                time.sleep(0.1)         # closed, or a passing failure such as too many open files
+                continue
+            try:
+                self._receive(conn)
+            except Exception:           # whatever one message holds, go on listening for the next
+                pass
+
+    def _receive(self, conn):
         with conn:
             conn.settimeout(2)
             data = b""
@@ -222,7 +253,7 @@ class InstanceServer:
                 conn.sendall(b"ok")
             except OSError:
                 pass
-        self.on_files(message.get("files") or [], message.get("token"))
+        self.relay.received.emit(message.get("files") or [], message.get("token"))
 
 
 def app_icon():
@@ -247,6 +278,7 @@ def window_for_files(windows, here=None):
 
 
 def open_from_another_launch(paths, token=None):
+    from PySide6.QtCore import Qt
     from PySide6.QtGui import QGuiApplication
     from .window import WINDOWS, MainWindow
     here = None
@@ -260,8 +292,8 @@ def open_from_another_launch(paths, token=None):
         win.show()
     if paths:
         win.open_files(paths)
-    if win.isMinimized():
-        win.showNormal()
+    if win.isMinimized():          # not showNormal(), which would also undo a maximized window
+        win.setWindowState(win.windowState() & ~Qt.WindowMinimized)
     platform = QGuiApplication.platformName()
     if token and platform.startswith("wayland"):
         # Wayland gives the focus only to a window that shows the launch's activation token,
@@ -302,13 +334,38 @@ def use_test_settings():
             QSettings.setPath(fmt, QSettings.UserScope, os.environ["KOSMOSPDF_SETTINGS_DIR"])
 
 
+def local_path(arg):
+    """The path of a file named on the command line, which may be a file:// address."""
+    if arg[:6].lower() != "file:/":
+        return os.path.abspath(arg)
+    from urllib.parse import unquote_to_bytes       # loaded only here, so a handoff stays quick
+    host, path = "", arg[5:]
+    if path.startswith("//"):
+        host, slash, path = path[2:].partition("/")
+        path = slash + path
+    path = os.fsdecode(unquote_to_bytes(path))
+    if WINDOWS:
+        if host and host.lower() != "localhost":
+            path = f"//{host}{path}"                # file://server/share/a.pdf
+        elif path[2:3] == ":":
+            path = path[1:]                         # file:///C:/a.pdf
+    return os.path.abspath(path)
+
+
+def files_in(args):
+    """The files among the command line's arguments. One that starts with "-" is an option,
+    unless there is a file of that name."""
+    return [local_path(a) for a in args if a not in ("--dev", "--new-instance")
+            and (not a.startswith("-") or os.path.isfile(a))]
+
+
 def main():
     # `kosmospdf label ...` labels exhibits from the command line, with no window (see cli).
     args = [a for a in sys.argv[1:] if a != "--dev"]
     if args and args[0] == "label":
         from .cli import main as label_main
         return label_main(args[1:])
-    files = [os.path.abspath(a) for a in sys.argv[1:] if not a.startswith("-")]
+    files = files_in(args)
     # --new-instance runs on its own, without taking over the running copy's socket.
     lock = None
     if "--new-instance" not in sys.argv:

@@ -14,6 +14,9 @@
 # The build files go first and the repository's index (summary, refs) last, so
 # anyone updating while it copies never sees an index that names files that
 # haven't arrived. Each server gets install files carrying its own address.
+#
+# Only a build that passed its tests is copied: flatpak_publish.sh then leaves
+# kosmospdf.tested beside the repository, with the build's version and git commit.
 set -eu
 
 root="$(dirname "$(dirname "$(readlink -f "$0")")")"
@@ -34,7 +37,10 @@ esac
 
 site="$cache/site"
 [ -f "$site/repo/summary" ] || { echo "Nothing to deploy: run tools/flatpak_publish.sh first."; exit 1; }
-version="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' "$root/kosmospdf/__init__.py")"
+[ -f "$site/kosmospdf.tested" ] || { echo "The build in $site is not tested: run tools/flatpak_publish.sh again."; exit 1; }
+version="$(sed -n 's/^version=//p' "$site/kosmospdf.tested")"
+commit="$(sed -n 's/^commit=//p' "$site/kosmospdf.tested")"
+[ -n "$version" ] || { echo "$site/kosmospdf.tested names no version: run tools/flatpak_publish.sh again."; exit 1; }
 
 # The install files, written for this server's address.
 extra="$(mktemp -d)"
@@ -68,7 +74,7 @@ EOF
 # For the landing page, if it wants to show the current version.
 printf '{"app": "%s", "version": "%s", "date": "%s"}\n' "$app" "$version" "$(date -u +%Y-%m-%d)" > "$extra/latest.json"
 
-echo "==> Deploying Kosmos PDF $version to $1 ($host:$dir, $url)"
+echo "==> Deploying Kosmos PDF $version (built from $commit) to $1 ($host:$dir, $url)"
 ssh "$host" "mkdir -p '$dir/repo'"
 index="--exclude=/summary* --exclude=/summaries/ --exclude=/refs/ --exclude=/delta-indexes/ --exclude=/config"
 work="--exclude=/tmp/ --exclude=/state/"

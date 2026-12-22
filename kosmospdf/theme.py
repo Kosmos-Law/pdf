@@ -4,8 +4,11 @@ Colours are derived from the Qt palette, which Qt reads from the GTK theme, so
 the app matches Mint-Y, Mint-Y-Dark, or whatever theme is active. Icons are
 Lucide (ISC licence, see icons/LICENSE-lucide), tinted to the theme's text colour.
 """
+import atexit
 import os
+import shutil
 import sys
+import tempfile
 
 from PySide6.QtCore import QByteArray, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPalette, QPen, QPixmap
@@ -269,16 +272,51 @@ def swatch(rgb):
     return icon
 
 
+_spare_dir = None
+
+
+def _spare_cache():
+    """A temporary folder for this run, for when the cache folder can't be written."""
+    global _spare_dir
+    if _spare_dir is None:
+        _spare_dir = tempfile.mkdtemp(prefix="kosmospdf-icons-")
+        atexit.register(shutil.rmtree, _spare_dir, ignore_errors=True)
+    return _spare_dir
+
+
+def _write_icon(path, svg):
+    """Under a temporary name first, so an interrupted write never leaves part of an icon
+    in the cache, to be used from then on."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    part = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(part, "w", encoding="utf-8") as f:
+            f.write(svg)
+        os.replace(part, path)
+    except OSError:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
+
+
 def icon_file(name, color, stroke=2.0):
     """Path to a tinted copy of a Lucide SVG, for use in stylesheets (which need a file)."""
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    path = os.path.join(CACHE_DIR, f"{name}-{color.name()[1:]}-{stroke}.svg")
-    if not os.path.exists(path):
-        svg = open(os.path.join(ICON_DIR, f"{name}.svg"), encoding="utf-8").read()
-        svg = svg.replace('stroke="currentColor"', f'stroke="{color.name()}"')
-        svg = svg.replace('stroke-width="2"', f'stroke-width="{stroke}"')
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(svg)
+    source = os.path.join(ICON_DIR, f"{name}.svg")
+    path = source                       # as it comes, untinted, if there is nowhere to write a copy
+    for folder in (lambda: CACHE_DIR, _spare_cache):
+        try:
+            copy = os.path.join(folder(), f"{name}-{color.name()[1:]}-{stroke}.svg")
+            if not os.path.isfile(copy) or not os.path.getsize(copy):
+                with open(source, encoding="utf-8") as f:
+                    svg = f.read()
+                svg = svg.replace('stroke="currentColor"', f'stroke="{color.name()}"')
+                _write_icon(copy, svg.replace('stroke-width="2"', f'stroke-width="{stroke}"'))
+            path = copy
+            break
+        except OSError:                 # a folder that can't be written, or a full disk
+            continue
     # Forward slashes: a stylesheet reads a backslash as an escape, so a Windows path
     # (C:\Users\...\AppData\...) came out garbled and the arrows it named never showed.
     return path.replace(os.sep, "/")

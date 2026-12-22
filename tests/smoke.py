@@ -2523,6 +2523,108 @@ check("labelling in place that fails part-way leaves every original as it was, a
       _lerr is not None and sorted(os.listdir(_ldir)) == ["Alpha.pdf", "Bravo.pdf", "Charlie.pdf"]
       and all(open(f, "rb").read() == _before[f] for f in _lfiles), str(sorted(os.listdir(_ldir))))
 
+# --- 0.6.3: handing files to the running copy, the icon cache, menu search -----------------------------------------
+import threading  # noqa: E402
+from PySide6.QtCore import QUrl  # noqa: E402
+from PySide6.QtGui import QAction  # noqa: E402
+from PySide6.QtWidgets import QWidget  # noqa: E402
+from kosmospdf import theme as _ap_theme  # noqa: E402
+from kosmospdf.menupanel import MenuPanel  # noqa: E402
+_ap_was = (_app.SOCKET_PATH, _app.WINDOWS)
+
+
+def _ap_wait(done):
+    for _ in range(100):
+        if done():
+            break
+        pump(20)
+
+
+# Nothing here runs the event loop while the files are sent, as when the window is busy.
+_app.SOCKET_PATH = os.path.join(OUT, "ap-063.sock")
+_ap_got = []
+_ap_server = _app.InstanceServer(lambda files, token: _ap_got.append((files, token, threading.current_thread())))
+_ap_sent = [_app.send_to_running([f"/{n}.pdf"]) for n in range(40)]
+_ap_long = ["/x/" + "é" * 100 + f"{n}.pdf" for n in range(600)]
+_ap_sent.append(_app.send_to_running(_ap_long, "a-token"))
+_ap_early = len(_ap_got)
+_ap_wait(lambda: len(_ap_got) == 41)
+check("a busy window still takes the files of many launches at once, in order, and of one with very many files",
+      all(_ap_sent) and _ap_early == 0 and [g[0] for g in _ap_got] == [[f"/{n}.pdf"] for n in range(40)] + [_ap_long]
+      and _ap_got[-1][1] == "a-token", f"sent {_ap_sent.count(True)}, received {len(_ap_got)}")
+check("the files are opened in the main thread, whichever thread received them",
+      all(g[2] is threading.main_thread() for g in _ap_got))
+_ap_server.close()
+check("once the app is quitting, a new launch is not told that its files were taken",
+      _app.send_to_running(["/late.pdf"]) is False)
+
+_app.WINDOWS = True                     # the way Windows does it (a port and a secret), which works here too
+_app.SOCKET_PATH = os.path.join(OUT, "ap-063.json")
+_ap_got.clear()
+_ap_server = _app.InstanceServer(lambda files, token: _ap_got.append(files))
+_ap_ok = _app.send_to_running(["/w.pdf"])
+_ap_secret, _ap_server.secret = _ap_server.secret, "another"
+_ap_stranger = _app.send_to_running(["/stranger.pdf"])
+_ap_server.secret = _ap_secret
+_ap_conn, _ = _app._connect()
+with _ap_conn:
+    _ap_conn.sendall(b"3")              # not a message at all: the server goes on listening
+_ap_again = _app.send_to_running(["/w2.pdf"])
+_ap_wait(lambda: len(_ap_got) == 2)
+_ap_server.close()
+check("on Windows, a launch gets its answer while the window is busy, and only with the right secret",
+      _ap_ok and _ap_again and not _ap_stranger and _ap_got == [["/w.pdf"], ["/w2.pdf"]],
+      f"{_ap_ok} {_ap_stranger} {_ap_again} {_ap_got}")
+_app.SOCKET_PATH, _app.WINDOWS = _ap_was
+
+_ap_win = window.MainWindow()
+_ap_win.showMaximized(); pump()
+_ap_win.showMinimized(); pump()
+_ap_min = _ap_win.isMinimized()
+_ap_win.last_used = max(x.last_used for x in window.WINDOWS) + 1
+_app.open_from_another_launch([os.path.join(SAMPLES, "sample.pdf")]); pump()
+check("a maximized window that was minimized comes back maximized when a file is handed to it",
+      _ap_min and _ap_win.isMaximized() and not _ap_win.isMinimized() and _ap_win.tabs.count() == 1)
+_ap_win.close(); pump()
+
+_ap_cwd = os.getcwd()
+_ap_dir = os.path.realpath(tempfile.mkdtemp(prefix="args", dir=OUT))
+_ap_url = QUrl.fromLocalFile(os.path.join(_ap_dir, "Exhibit é 100%.pdf")).toString(QUrl.FullyEncoded)
+os.chdir(_ap_dir)
+open("-draft.pdf", "w").close()
+_ap_files = _app.files_in(["--dev", "--new-instance", _ap_url, "-draft.pdf", "-missing.pdf", "plain.pdf"])
+os.chdir(_ap_cwd)
+check("a file:// address and a file whose name starts with - are opened; options are not taken for files",
+      _ap_files == [os.path.join(_ap_dir, n) for n in ("Exhibit é 100%.pdf", "-draft.pdf", "plain.pdf")],
+      f"{_ap_url} {_ap_files}")
+
+_ap_cache = _ap_theme.CACHE_DIR
+_ap_theme.CACHE_DIR = os.path.join(OUT, "ap-icons")
+shutil.rmtree(_ap_theme.CACHE_DIR, ignore_errors=True)
+_ap_icon = _ap_theme.icon_file("x", QColor("#123456"))
+_ap_whole = open(_ap_icon, encoding="utf-8").read()
+open(_ap_icon, "w").close()             # as a write cut short by a full disk or a crash left it
+_ap_theme.icon_file("x", QColor("#123456"))
+check("an icon left empty in the cache is written again, and no temporary file stays behind",
+      "#123456" in _ap_whole and open(_ap_icon, encoding="utf-8").read() == _ap_whole
+      and os.listdir(_ap_theme.CACHE_DIR) == [os.path.basename(_ap_icon)], str(os.listdir(_ap_theme.CACHE_DIR)))
+_ap_theme.CACHE_DIR = os.path.join(_ap_icon, "icons")       # inside a file, so it can't be created
+_ap_spare = _ap_theme.icon_file("x", QColor("#123456"))
+_ap_theme.CACHE_DIR = _ap_cache
+check("with a cache folder that can't be written, icons go to a temporary folder and the app still starts",
+      open(_ap_spare, encoding="utf-8").read() == _ap_whole and not _ap_spare.startswith(_ap_icon), _ap_spare)
+
+_ap_act = QAction("A&&B.pdf")
+_ap_save = QAction("&Save")
+_ap_host = QWidget()
+_ap_panel = MenuPanel(lambda: ([_ap_save], [("Recent", [_ap_act])], []), _ap_host)
+_ap_found = []
+for _ap_text in ("a&b", "save", "a&&b"):
+    _ap_panel.search.setText(_ap_text)
+    _ap_found.append([r.label() for r in _ap_panel.rows if r.action is not None])
+check("searching the menu for a&b finds a recent file shown as A&B.pdf",
+      _ap_found == [["A&B.pdf"], ["Save"], []], str(_ap_found))
+
 # --- 0.6.3: launches at the same moment ----------------------------------------------------------------------------
 _real_socket_path = _app.SOCKET_PATH
 _app.SOCKET_PATH = os.path.join(OUT, "launch-063.sock")
