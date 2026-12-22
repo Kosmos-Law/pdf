@@ -32,6 +32,8 @@ WORKERS = max(0, int(os.environ.get("KOSMOSPDF_RENDER_WORKERS") or min(2, max(1,
 SNAPSHOT_DELAY = 300          # ms after a change before a fresh snapshot is considered
 STALE_PAGES = 8               # this many pages changed since the snapshot calls for a fresh one
 SNAPSHOT_MAX = 400 << 20      # a document larger than this is not copied to the helpers
+HANG = 30                     # seconds on one page after which a helper is taken to be stuck
+RESTARTS = 3                  # stuck helpers replaced in one run of the app; after that they are just stopped
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
@@ -58,6 +60,7 @@ class Worker:
         self.connected = False      # the fields below are only touched in the window's thread
         self.gone = False
         self.job = None             # (job id, weak reference to who asked, their token, pdoc.uid, page key)
+        self.since = 0              # when it was given that job
         self.outbox = queue.SimpleQueue()
         self.proc = None
         try:
@@ -120,6 +123,14 @@ class Worker:
         except Exception:
             pass
 
+    def kill(self):
+        """End the process at once. Its going is then reported like any other (see _watch)."""
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+
     def stop(self):
         self.gone = True
         self.outbox.put(None)
@@ -158,6 +169,10 @@ class Renderer(QObject):
         self.docs = {}              # pdoc.uid -> Snapshot
         self.wants = {}             # id(owner) -> [priority, order, weak ref to owner, pdoc.uid, requests]
         self._ids = itertools.count(1)
+        self.restarts = 0
+        self._watchdog = QTimer(self)       # runs while a helper has a page in hand (see _check)
+        self._watchdog.setInterval(2000)
+        self._watchdog.timeout.connect(self._check)
         self.event.connect(self._on_event)
         atexit.register(self.shutdown)
         app = QCoreApplication.instance()
@@ -255,8 +270,9 @@ class Renderer(QObject):
                 w.outbox.put(("drop", st.sid))
         self._dispatch()
 
-    def _refresh(self, uid):
-        """Take a fresh snapshot if the document has changed enough since the last."""
+    def _refresh(self, uid, force=False):
+        """Take a fresh snapshot if the document has changed enough since the last, or
+        whatever it has changed when a new helper needs a copy."""
         st = self.docs.get(uid)
         pdoc = st.ref() if st else None
         if pdoc is None or not self._alive():
@@ -264,7 +280,7 @@ class Renderer(QObject):
         try:
             keys = [pdoc.key(i) for i in range(pdoc.page_count)]
             stale = sum(k not in st.keymap for k in keys)
-            if st.sid is not None and st.generation == pdoc.generation and stale < STALE_PAGES:
+            if st.sid is not None and st.generation == pdoc.generation and stale < STALE_PAGES and not force:
                 return
             data = pdoc.doc.tobytes()
         except Exception:
@@ -281,7 +297,9 @@ class Renderer(QObject):
             if st.sid is not None:
                 w.outbox.put(("drop", st.sid))
         st.generation = pdoc.generation
-        st.loaded, st.failed = set(), set()
+        st.loaded = set()
+        if not force:               # (a page that stuck a helper is not tried on its replacement)
+            st.failed = set()
         if len(data) > SNAPSHOT_MAX:
             st.sid, st.keymap, st.pending, st.skip = None, {}, set(), pdoc.generation
         else:
@@ -354,7 +372,32 @@ class Renderer(QObject):
                 ref, token, sid, index, scale, uid, key = found
                 job = next(self._ids)
                 w.job = (job, ref, token, uid, key)
+                w.since = time.monotonic()
                 w.outbox.put(("render", job, sid, index, scale))
+                if not self._watchdog.isActive():
+                    self._watchdog.start()
+
+    def _check(self):
+        """A helper that has had one page in hand for too long is stuck on it (a page MuPDF
+        never finishes): without this, two such pages would leave every page not yet drawn
+        blank for good. The helper is ended and another started in its place, and that
+        page is drawn in the window's process from then on."""
+        working = False
+        for w in list(self.workers):
+            if w.job is None or w.gone:
+                continue
+            working = True
+            if time.monotonic() - w.since > HANG:
+                if w.job[3] in self.docs:
+                    self.docs[w.job[3]].failed.add(w.job[4])
+                if self.restarts < RESTARTS:
+                    self.restarts += 1
+                    self.workers.append(Worker(self))
+                    for uid in list(self.docs):         # the new helper needs its copy of each document
+                        self._refresh(uid, force=True)
+                w.kill()
+        if not working:
+            self._watchdog.stop()
 
     def _next(self, w):
         """Take the most urgent request this worker can draw now: the views' before the

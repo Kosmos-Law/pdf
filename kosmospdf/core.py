@@ -5,11 +5,13 @@ space; what the user sees is the rotated page. Convert with
 ``page.derotation_matrix`` (screen -> PDF) and ``page.rotation_matrix``
 (PDF -> screen).
 """
+import collections
 import itertools
 import os
 import re
 import secrets
 import shutil
+import tempfile
 import time
 
 import pymupdf as fitz
@@ -77,6 +79,14 @@ def annot_of(page, xref):
         return None
 
 
+def in_portal(path):
+    """Whether the path is one the desktop's document portal has lent to the sandboxed app
+    (the Flatpak, for a file outside the home folder: a USB stick, /mnt). Only that one
+    name is real there: another name written beside it, a temporary file or the same
+    name with ".pdf" added, is accepted and then quietly thrown away."""
+    return bool(re.match(r"/run/user/\d+/doc/", os.path.realpath(path)))
+
+
 def disk_stamp(path):
     """What tells a file from a later version of it: its size and when it was written."""
     try:
@@ -119,17 +129,155 @@ def _marked_text(page, areas):
         spot = fitz.Rect(mid.x - half, mid.y - half, mid.x + half, mid.y + half)
         if not any(a.contains(mid) for a in areas):
             run = None
-            kept.append(c)
+            kept.append((c, box.tl))
         elif run is not None and line == n and (abs(dy) < 0.01 or abs(dx) < 0.01):
             run = spots[-1] = run | spot        # one strip through the middle of the run
         else:
             run, line = spot, n
             spots.append(run)
-    return spots, "".join(kept)
+    return spots, kept
 
 
 def _text_now(page):
     return "".join(c for c, _, _, _ in _chars(page))
+
+
+def _tokens(stream):
+    """A page's content split into its tokens, as [kind, bytes] pairs that join back into
+    the same bytes: "ws" (space and comments), "str", "num", "name", "mark" (brackets), "op"
+    and "raw" (the data of an inline image)."""
+    out, i, n = [], 0, len(stream)
+    edge = b" \t\r\n\f\0()<>[]/%"
+    while i < n:
+        c = stream[i:i + 1]
+        j = i + 1
+        if c in b" \t\r\n\f\0%":
+            kind = "ws"
+            j = i
+            while j < n and stream[j:j + 1] in b" \t\r\n\f\0%":
+                if stream[j:j + 1] == b"%":
+                    while j < n and stream[j:j + 1] not in b"\r\n":
+                        j += 1
+                else:
+                    j += 1
+        elif c == b"(":
+            kind, depth = "str", 1
+            while j < n and depth:
+                d = stream[j:j + 1]
+                j += 2 if d == b"\\" else 1
+                depth += (d == b"(") - (d == b")")
+        elif c == b"<" and stream[j:j + 1] != b"<":
+            kind = "str"
+            j = stream.find(b">", i) + 1 or n
+        elif c in b"<>[]":
+            kind = "mark"
+            j += stream[j:j + 1] == c and c in b"<>"
+        else:
+            while j < n and stream[j:j + 1] not in edge:
+                j += 1
+            word = stream[i:j]
+            kind = "name" if c == b"/" else "num" if re.fullmatch(rb"[+-]?(\d+\.?\d*|\.\d+)", word) else "op"
+            if word == b"ID":             # an inline image: its data runs to the EI that ends it
+                out.append([kind, word])
+                end = re.compile(rb"\sEI(?=[\s\[\]()<>/%]|$)").search(stream, j)
+                i, j, kind = j, end.start() if end else n, "raw"
+        out.append([kind, stream[i:j]])
+        i = j
+    return out
+
+
+def _shows(tokens):
+    """The operations in a page's tokens that show text from an array of strings and
+    adjustments (TJ): for each, what it says and the positions of its strings and numbers."""
+    found, start = [], 0
+    for at, (kind, word) in enumerate(tokens):
+        if kind == "op":
+            if word == b"TJ":
+                found.append((b" ".join(w for k, w in tokens[start:at + 1] if k != "ws"),
+                              [n for n in range(start, at) if tokens[n][0] in ("str", "num")]))
+            start = at + 1
+    return found
+
+
+def _places(page):
+    """Where each visible character on the page stands, in the order of its content."""
+    return [(c, box.tl) for c, box, _, _ in _chars(page) if not c.isspace()]
+
+
+def _close_up(page, kept, shown):
+    """Put the text after each removed word back where it was. Where MuPDF takes characters
+    out of an array of strings it leaves an adjustment for their width, and (MuPDF 1.28)
+    that adjustment is short by the width of the first of them: the rest of the line moves
+    left by one character, and the next word's first letter can end up under the box.
+    `kept` is where every remaining character stood before, `shown` the text-showing
+    operations the page had then; an operation that isn't among those is one the redaction
+    rewrote. Each adjustment made here is measured, and undone unless it puts the first
+    out-of-place character back exactly and moves none before it."""
+    doc = page.parent
+    kept = [k for k in kept if not k[0].isspace()]
+
+    def wrong():
+        """The first character not where it was, and how far off; -1 if all are in place."""
+        now = _places(page)
+        if [c for c, _ in now] != [c for c, _ in kept]:
+            return None, None
+        for n, ((_, was), (_, at)) in enumerate(zip(kept, now)):
+            if abs(at.x - was.x) > 0.25 or abs(at.y - was.y) > 0.25:
+                return n, at
+        return -1, None
+
+    def put(xref, tokens):
+        doc.update_stream(xref, b"".join(w for _, w in tokens))
+
+    tries = 0
+    done = set()                        # the strings an adjustment has been settled before
+    while tries < 400:
+        n, at = wrong()
+        if n is None or n < 0:
+            break
+        fixed = False
+        for xref in page.get_contents():
+            original = doc.xref_stream(xref)
+            tokens = _tokens(original)
+            before = collections.Counter(shown)
+            for said, items in _shows(tokens):
+                if before[said] > 0:                # untouched by the redaction
+                    before[said] -= 1
+                    continue
+                for a, b in zip([None] + items, items):
+                    if tokens[b][0] != "str" or (xref, b) in done or tries >= 400:
+                        continue
+                    tries += 1
+                    number = a is not None and tokens[a][0] == "num"
+
+                    def adjusted(by):
+                        new = [list(t) for t in tokens]
+                        if number:
+                            new[a][1] = b"%.4f" % (float(tokens[a][1]) + by)
+                        else:
+                            new.insert(b, ["num", b"%.4f" % by])
+                        return new
+                    put(xref, adjusted(-1000))
+                    n2, moved = wrong()
+                    step = (moved - at) if n2 == n else None
+                    if step is None or abs(step) < 0.5:
+                        put(xref, tokens)               # not the adjustment before this character
+                        continue
+                    need = kept[n][1] - at
+                    by = -1000 * (need.x * step.x + need.y * step.y) / (step.x ** 2 + step.y ** 2)
+                    put(xref, adjusted(by))
+                    n3, _ = wrong()
+                    if n3 is not None and (n3 < 0 or n3 > n):
+                        done.add((xref, b if number else b + 1))
+                        fixed = True
+                        break
+                    put(xref, tokens)
+                if fixed:
+                    break
+            if fixed:
+                break
+        if not fixed:
+            break
 
 
 def _marked_drawings(page, areas):
@@ -179,12 +327,15 @@ def redact_page(page, areas, style="black"):
                     doc.xref_set_key(xref, key, "null")
                 page.delete_widget(w)
         # Text: only the characters under the areas.
+        page.clean_contents()                 # the content in MuPDF's own form, to tell afterwards what the redaction rewrote
+        shown = [said for xref in page.get_contents() for said, _ in _shows(_tokens(doc.xref_stream(xref) or b""))]
         spots, kept = _marked_text(page, areas)
         _redact(page, spots, False, **{**NONE, "text": fitz.PDF_REDACT_TEXT_REMOVE})
-        if _text_now(page).split() != kept.split():
+        if _text_now(page).split() != "".join(c for c, _ in kept).split():
             # Not exactly the marked characters went (MuPDF and the text as read here
             # disagree about this page): take everything the areas touch, as before.
             _redact(page, areas, False, **{**NONE, "text": fitz.PDF_REDACT_TEXT_REMOVE})
+            kept = None
         # Line art mostly under an area goes whole.
         _redact(page, _marked_drawings(page, areas), False,
                 **{**NONE, "graphics": fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED})
@@ -204,6 +355,8 @@ def redact_page(page, areas, style="black"):
             cleaned = hidden.sub(b"", stream) if stream else stream
             if cleaned != stream:
                 doc.update_stream(xref, cleaned)
+        if kept and spots:                    # last, as each pass above writes the page's text out again
+            _close_up(page, kept, shown)
     finally:
         page.set_rotation(rotation)
 
@@ -227,6 +380,32 @@ def forget_alternatives(doc):
         for key in ("ActualText", "Alt"):
             if key in keys:
                 doc.xref_set_key(xref, key, "null")
+
+
+def carried(doc):
+    """What a document holds beside its pages that could repeat their content: whether it
+    has properties (a title, an author, keywords), and how many bookmarks and attached files."""
+    info = doc.metadata or {}
+    props = any(info.get(k) for k in ("title", "author", "subject", "keywords")) or bool(doc.xref_xml_metadata())
+    files = doc.embfile_count() + sum(1 for page in doc for _ in page.annots(types=[fitz.PDF_ANNOT_FILE_ATTACHMENT]))
+    return props, len(doc.get_toc(simple=True)), files
+
+
+def forget_carried(doc):
+    """Drop those from a redacted copy. A title such as "Doe v. Roe - Complaint.docx", a
+    bookmark naming a witness, or the unredacted original attached to the file would each
+    give back what the redaction took out, and nothing on the pages shows they are there."""
+    doc.set_metadata({})
+    doc.del_xml_metadata()
+    if doc.get_toc(simple=True):
+        doc.set_toc([])
+    for name in list(doc.embfile_names()):
+        doc.embfile_del(name)
+    for page in doc:
+        for xref in [a.xref for a in page.annots(types=[fitz.PDF_ANNOT_FILE_ATTACHMENT])]:
+            a = annot_of(page, xref)
+            if a is not None:
+                page.delete_annot(a)
 
 
 def page_needs_ocr(page):
@@ -263,8 +442,19 @@ def image_to_pdf(path, page_size="Letter"):
             buf.open(QIODevice.WriteOnly)
             img.save(buf, "JPEG", 92)
             data, ext = bytes(buf.data()), "jpg"
-    with fitz.open(stream=data, filetype=ext) as img_doc:
-        src = fitz.open("pdf", img_doc.convert_to_pdf())
+    try:
+        with fitz.open(stream=data, filetype=ext) as img_doc:
+            src = fitz.open("pdf", img_doc.convert_to_pdf())
+    except Exception:
+        # A kind of picture MuPDF doesn't read (WebP): Qt may, and hands it on as a PNG.
+        img = QImageReader(path).read()
+        if img.isNull():
+            raise
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        img.save(buf, "PNG")
+        with fitz.open(stream=bytes(buf.data()), filetype="png") as img_doc:
+            src = fitz.open("pdf", img_doc.convert_to_pdf())
     if page_size not in PAGE_SIZES:
         return src
     out = fitz.open()
@@ -343,7 +533,8 @@ class PdfDocument(QObject):
         self.title = title or (os.path.basename(path) if path else "Untitled")
         self.folder = os.path.dirname(path) if path else None   # where Save As starts
         # The password typed to open the file, and what it allowed: a save protects the
-        # file again with the same (see save). None for a file that needed no password.
+        # file again with the same (see save). "" for a file that opens without one but
+        # restricts what may be done with it; None for a file with no protection.
         self.password = None
         self.permissions = None
         self.owner = False            # whether that password is the owner's (it lifts the file's restrictions)
@@ -464,6 +655,8 @@ class PdfDocument(QObject):
         self.edited(pages)
 
     def delete_pages(self, pages):
+        if not pages:
+            return
         self.checkpoint()
         self.doc.delete_pages(sorted(set(pages)))
         self.set_modified(True)
@@ -530,7 +723,8 @@ class PdfDocument(QObject):
         "<title> - Redacted.pdf" for the same folder. This document is left as it is, so
         redacting never changes the original; and the copy has no undo history, so the
         removed content can't be brought back into it. Each redacted area is left as a box
-        in the given style (see REDACT_STYLES)."""
+        in the given style (see REDACT_STYLES). The copy also leaves out the document's
+        properties, bookmarks and attached files (see forget_carried)."""
         self.settle()
         doc = fitz.open("pdf", self.doc.tobytes())
         claim_store(doc)
@@ -542,6 +736,7 @@ class PdfDocument(QObject):
                 redacted = True
         if redacted:
             forget_alternatives(doc)
+            forget_carried(doc)
         copy = PdfDocument(doc, title=f"{os.path.splitext(self.title)[0]} - Redacted.pdf")
         copy.folder = self.folder
         copy.password, copy.permissions, copy.owner = self.password, self.permissions, self.owner
@@ -570,10 +765,14 @@ class PdfDocument(QObject):
         password is protected again with that password. A link is followed, so the file it
         points to is the one replaced, and the file keeps its permissions."""
         target = os.path.realpath(path)
-        tmp = target + ".kosmospdf-tmp"
+        lent = in_portal(target)
+        # Beside the target, so that putting it in place is one step; a file lent by the
+        # portal has no "beside", so that one is written elsewhere and copied over it.
+        tmp = os.path.join(tempfile.gettempdir(), f"kosmospdf-{secrets.token_hex(8)}.pdf") if lent \
+            else os.path.join(os.path.dirname(target), f".{secrets.token_hex(6)}.kosmospdf-tmp")   # (short: the name it replaces may be near the limit)
         out = self._written()
         try:
-            if self.password:
+            if self.password is not None:
                 # The user's password opens the file as before, with the same restrictions.
                 # The owner's password isn't known unless that was the one typed, so the
                 # file gets a new, random one: nothing then lifts the restrictions, which
@@ -584,11 +783,16 @@ class PdfDocument(QObject):
                          permissions=self.permissions if self.permissions is not None else 4095)
             else:
                 out.save(tmp, garbage=3, deflate=True)
-            try:
-                shutil.copymode(target, tmp)
-            except OSError:           # a new file
-                pass
-            os.replace(tmp, target)
+            if lent:
+                with open(tmp, "rb") as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                os.unlink(tmp)
+            else:
+                try:
+                    shutil.copymode(target, tmp)
+                except OSError:           # a new file
+                    pass
+                os.replace(tmp, target)
         except BaseException:
             try:
                 os.unlink(tmp)

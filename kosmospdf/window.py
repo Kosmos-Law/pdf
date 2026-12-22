@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QFileDia
                                QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 from . import dialogs, labels, printing, renderer, updates
-from .core import (MIME_PAGES, MIME_TAB, REDACT_STYLES, PdfDocument, claim_store, is_image, load_any, mark_redaction, mime_pdf_bytes,
+from .core import (MIME_PAGES, MIME_TAB, REDACT_STYLES, PdfDocument, carried, claim_store, in_portal, is_image, load_any, mark_redaction, mime_pdf_bytes,
                    pages_mime)
 from .pageview import HIGHLIGHT_COLORS, PageView
 from . import theme
@@ -278,6 +278,21 @@ class FindBar(QToolBar):
             self.edit.style().polish(self.edit)
 
 
+def tab_text(pdoc):
+    """The document's name for a tab, where a "&" would otherwise be taken as marking a
+    shortcut letter and vanish: "Smith&Jones.pdf" shown as "SmithJones.pdf"."""
+    return pdoc.display_name().replace("&", "&&")
+
+
+def setting(key, default, allowed=None):
+    """A stored choice, or the default if what is stored is damaged (a list where a word
+    should be, a name no longer offered)."""
+    value = dialogs.settings().value(key, default)
+    if not isinstance(value, type(default)) or (allowed is not None and value not in allowed):
+        return default
+    return value
+
+
 class DocTab(QWidget):
     """One open document: thumbnails on the left, pages on the right."""
 
@@ -319,7 +334,7 @@ class DocTab(QWidget):
         if w:
             i = w.tabs.indexOf(self)
             if i >= 0:
-                w.tabs.setTabText(i, self.pdoc.display_name())
+                w.tabs.setTabText(i, tab_text(self.pdoc))
                 w.tabs.setTabToolTip(i, self.pdoc.path or "Not saved yet")
             w.update_window_title()
             w.update_badges()
@@ -374,12 +389,16 @@ class DocTab(QWidget):
         at = self.insert_point()
         data = mime_pdf_bytes(mime)
         if data:
-            self.insert_pdf_bytes(data, at)
+            try:
+                self.insert_pdf_bytes(data, at)
+            except Exception:           # another program put something on the clipboard that isn't a PDF
+                self.status("What is on the clipboard could not be read as pages.")
         elif mime.hasImage():
             img = QGuiApplication.clipboard().image()
-            path = os.path.join(tempfile.mkdtemp(prefix="kosmospdf-"), "clipboard.png")
-            img.save(path)
-            self.insert_files([path], at)
+            with tempfile.TemporaryDirectory(prefix="kosmospdf-") as folder:     # (the picture isn't left behind)
+                path = os.path.join(folder, "clipboard.png")
+                img.save(path)
+                self.insert_files([path], at)
         elif mime.hasUrls():
             self.insert_files([u.toLocalFile() for u in mime.urls() if u.isLocalFile()], at)
         else:
@@ -511,25 +530,34 @@ class ExternalJob:
 
     def __init__(self, win, tab, args, label):
         self.win, self.tab, self.label = win, tab, label
-        self.tmp = tempfile.TemporaryDirectory(prefix="kosmospdf-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="kosmospdf-", ignore_cleanup_errors=True)
         self.src = os.path.join(self.tmp.name, "in.pdf")
         self.dst = os.path.join(self.tmp.name, "out.pdf")
         with open(self.src, "wb") as f:
             f.write(tab.pdoc.to_bytes())
         self.proc = QProcess(win)
+        self.cancelled = self.over = False
         env = QProcessEnvironment()          # as the app sees it now, including the bundled tools' PATH
         for k, v in os.environ.items():
             env.insert(k, v)
+        # Its working files (pictures of every page, the text it reads off them) go in the
+        # job's own folder, which is removed at the end: stopped part-way, it has no chance
+        # to clear them out of the shared temporary folder itself.
+        work = os.path.join(self.tmp.name, "work")
+        os.mkdir(work)
+        for k in ("TMPDIR", "TEMP", "TMP"):
+            env.insert(k, work)
         self.proc.setProcessEnvironment(env)
         self.proc.setProcessChannelMode(QProcess.MergedChannels)
         self.proc.readyReadStandardOutput.connect(self._output)
         self.proc.finished.connect(self._finished)
+        self.proc.errorOccurred.connect(self._error)
         self.log = []
         self.dlg = QProgressDialog(f"{label}…", "Cancel", 0, 0, win)
         self.dlg.setWindowTitle(label)
         self.dlg.setMinimumWidth(460)
         self.dlg.setWindowModality(Qt.WindowModal)
-        self.dlg.canceled.connect(self.proc.kill)
+        self.dlg.canceled.connect(self.cancel)
         self.dlg.show()
         if sys.platform == "win32":
             args = ["--use-threads"] + args   # worker threads, not processes: each process would open a console window
@@ -543,19 +571,51 @@ class ExternalJob:
                 self.log.append(line)
                 self.dlg.setLabelText(f"{self.label}…\n{line[:90]}")
 
-    def _finished(self, code, status):
+    def cancel(self):
+        """Ask it to stop, so that it can end the programs it started, and make it if it hasn't shortly."""
+        self.cancelled = True
+        self.proc.terminate()
+        QTimer.singleShot(3000, self.proc, self.proc.kill)
+
+    def _error(self, error):
+        if error == QProcess.FailedToStart:       # Qt reports this in place of finished()
+            self._finished(-1, QProcess.CrashExit, "ocrmypdf could not be started.")
+
+    def _finished(self, code, status, problem=None):
+        if self.over:
+            return
+        self.over = True
         self.dlg.reset()
         self.win.jobs.discard(self)
-        if status == QProcess.NormalExit and code == 0 and os.path.exists(self.dst):
-            self.tab.pdoc.replace(open(self.dst, "rb").read())
-            self.tab.status(f"{self.label} finished. Save to keep the result.")
+        if self.cancelled:
+            pass
+        elif status == QProcess.NormalExit and code == 0 and os.path.exists(self.dst):
+            try:
+                with open(self.dst, "rb") as f:
+                    self.tab.pdoc.replace(f.read())
+                self.tab.status(f"{self.label} finished. Save to keep the result.")
+            except Exception as exc:        # what it wrote can't be opened: the document stays as it was
+                QMessageBox.warning(self.win, self.label, f"{self.label} did not give a usable file:\n{exc}")
         elif code == 6:   # ocrmypdf: page already has text
             QMessageBox.information(self.win, self.label, "Every page already has text, so there was nothing to OCR.\n"
                                     "Choose Redo or Force in the OCR options if the existing text is poor.")
         elif status == QProcess.NormalExit:
             QMessageBox.warning(self.win, self.label, f"{self.label} did not finish (exit code {code}).\n\n"
                                 + "\n".join(self.log[-12:]))
-        self.tmp.cleanup()
+        else:
+            QMessageBox.warning(self.win, self.label, f"{self.label} did not finish: "
+                                + (problem or "ocrmypdf stopped unexpectedly.") + "\n\n" + "\n".join(self.log[-12:]))
+        if self.cancelled:
+            # The programs it started may write for a moment yet; the folder goes once they are done.
+            QTimer.singleShot(8000, self.win, self._clear)
+        else:
+            self._clear()
+
+    def _clear(self):
+        try:
+            self.tmp.cleanup()
+        except OSError:
+            pass
 
 
 class MainWindow(QMainWindow):
@@ -610,7 +670,7 @@ class MainWindow(QMainWindow):
         self.font_size.setProperty("keepsTypewriterOpen", True)
         self.font_size.valueChanged.connect(lambda v: self.tab and self.tab.view.set_font_size(v))
         self.font_size.valueChanged.connect(lambda v: dialogs.settings().setValue("tools/typewriter_size", v))
-        self.hl_color = HIGHLIGHT_COLORS.get(dialogs.settings().value("tools/highlight", "Yellow"), HIGHLIGHT_COLORS["Yellow"])
+        self.hl_color = HIGHLIGHT_COLORS[setting("tools/highlight", "Yellow", HIGHLIGHT_COLORS)]
         self.label_params = None          # the exhibit label being placed, while in "label" mode
         self.colors = None
         self.ocr_needed = False
@@ -857,7 +917,7 @@ class MainWindow(QMainWindow):
         self.apply_toolbar()
         self.build_redact_bar()
         self.set_redact_by("text")
-        style = dialogs.settings().value("redact/style", "black")
+        style = setting("redact/style", "black", REDACT_STYLES)
         self.set_redact_style(style if style in REDACT_STYLES else "black")
         self.findbar = FindBar(self)
         self.findbar.visibilityChanged.connect(a["find_bar"].setChecked)
@@ -1102,7 +1162,7 @@ class MainWindow(QMainWindow):
             self.actions_by_name["undo"].setEnabled(pdoc.can_undo())
             self.actions_by_name["redo"].setEnabled(pdoc.can_redo())
             self.page_box.validator().setTop(max(1, pdoc.page_count))
-            if not self.page_box.hasFocus():
+            if not (self.page_box.hasFocus() and self.page_box.isModified()):     # not while a number is being typed
                 self.page_box.setText(str(self.tab.view.current_page + 1))
             self.page_total.setText(f" / {pdoc.page_count} ")
             z = self.tab.view
@@ -1282,7 +1342,7 @@ class MainWindow(QMainWindow):
         return self.add_tab(tab, index)
 
     def add_tab(self, tab, index=-1):
-        i = self.tabs.insertTab(index if index >= 0 else self.tabs.count(), tab, tab.pdoc.display_name())
+        i = self.tabs.insertTab(index if index >= 0 else self.tabs.count(), tab, tab_text(tab.pdoc))
         tab.view.current_page_changed.connect(self._page_changed)
         tab.view.zoom_changed.connect(self._view_changed)
         tab.view.status.connect(self._view_status)
@@ -1306,7 +1366,13 @@ class MainWindow(QMainWindow):
         self.tabs.removeTab(self.tabs.indexOf(tab))
         self.update_state()
         if not self.tabs.count() and len(WINDOWS) > 1:
-            QTimer.singleShot(0, self.close)
+            QTimer.singleShot(0, self._close_if_empty)
+
+    def _close_if_empty(self):
+        """A window whose last tab has gone closes, unless a tab has come back by now or it
+        is in the middle of something that closed the tab itself (see label_files)."""
+        if not self.tabs.count() and len(WINDOWS) > 1 and not getattr(self, "_staying", False):
+            self.close()
 
     def _page_changed(self, i):
         if self.sender() is (self.tab.view if self.tab else None):
@@ -1458,10 +1524,14 @@ class MainWindow(QMainWindow):
                         password = self.unlock(doc, path)
                         if password is None:
                             continue
+                    if not doc.page_count:
+                        raise ValueError("it has no pages.")
                     pdoc = PdfDocument(doc, path=path)
                     if password is not None:      # a save protects the file again with it
                         pdoc.password, pdoc.permissions = password, doc.permissions
                         pdoc.owner = bool(doc.authenticate(password) & 4)
+                    elif doc.metadata.get("encryption"):      # restricted only: it opens without a password
+                        pdoc.password, pdoc.permissions = "", doc.permissions
             except Exception as exc:
                 QMessageBox.warning(self, "Open", f"Could not open {os.path.basename(path)}:\n{exc}")
                 continue
@@ -1542,7 +1612,7 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Save As", start, "PDF files (*.pdf)")
         if not path:
             return False
-        if not path.lower().endswith(".pdf"):
+        if not path.lower().endswith(".pdf") and not in_portal(path):    # (a lent name can't be changed)
             path += ".pdf"
             # The dialog asked about replacing the name as typed, not this one.
             if os.path.exists(path) and QMessageBox.question(
@@ -1564,6 +1634,9 @@ class MainWindow(QMainWindow):
         if tab.pdoc.changed_on_disk(path) and QMessageBox.question(
                 self, "Save", f"{os.path.basename(path)} has been changed by another program (or by a sync from "
                 "another computer) since it was opened here. Save anyway, replacing that version?") != QMessageBox.Yes:
+            return False
+        if os.path.exists(path) and not os.access(path, os.W_OK) and QMessageBox.question(
+                self, "Save", f"{os.path.basename(path)} is marked read-only. Replace it anyway?") != QMessageBox.Yes:
             return False
         n = tab.pdoc.redaction_count()
         if n:
@@ -1630,9 +1703,9 @@ class MainWindow(QMainWindow):
             return self.save(tab)
         return r == QMessageBox.Discard
 
-    def close_tab(self, tab):
+    def close_tab(self, tab, asked=False):
         self.tabs.setCurrentWidget(tab)
-        if not self.maybe_save(tab):
+        if not asked and not self.maybe_save(tab):
             return False
         if tab.pdoc.path:
             dialogs.remember_view(tab.pdoc.path, tab.view.zoom, tab.view.fit, tab.view.current_page)
@@ -1644,10 +1717,15 @@ class MainWindow(QMainWindow):
         return True
 
     def closeEvent(self, e):
+        # Every tab is asked about before any is closed: Cancel at the third then leaves the
+        # first two open, and what was to be discarded in them still there.
         for t in self.doc_tabs():
-            if not self.close_tab(t):
+            self.tabs.setCurrentWidget(t)
+            if not self.maybe_save(t):
                 e.ignore()
                 return
+        for t in self.doc_tabs():
+            self.close_tab(t, asked=True)
         if self in WINDOWS:
             WINDOWS.remove(self)
         s = dialogs.settings()
@@ -1763,8 +1841,10 @@ class MainWindow(QMainWindow):
                                         "These files are open with unsaved changes; save or close them first:\n"
                                         + "\n".join(unsaved))
                 return
+            was_open = [t.pdoc.path for _, t in open_tabs]
             for w, t in open_tabs:
                 reopen.append(wanted[os.path.realpath(t.pdoc.path)])
+                w._staying = True           # a window left with no tab stays, to take its file back
                 w.close_tab(t)
         progress = QProgressDialog("Labelling…", None, 0, len(files), self)
         progress.setWindowTitle("Label Exhibit Files")
@@ -1784,12 +1864,14 @@ class MainWindow(QMainWindow):
             progress.reset()
             QMessageBox.warning(self, "Label Exhibit Files", f"Stopped:\n{exc}\n\nNo file was changed.")
             if reopen:
-                self.open_files(files)
+                self.open_files(was_open)
+            self._labelling_over()
             return
         progress.setValue(len(files))
         labels.remember(dialogs.settings(), dict(params, designation=done[-1][1]), placed=True)
         if reopen:
             self.open_files(reopen)
+        self._labelling_over()
         renumbered = sum(1 for _, _, had in done if had)
         where = "where they were" if in_place else f"into {dlg.folder.text()}"
         what = f"Labelled {len(done)} file(s), {done[0][1]} to {done[-1][1]}, {where}."
@@ -1802,6 +1884,13 @@ class MainWindow(QMainWindow):
         box.exec()
         if box.clickedButton() is open_folder:
             QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(done[0][0])))
+
+    def _labelling_over(self):
+        for w in list(WINDOWS):
+            if getattr(w, "_staying", False):
+                w._staying = False
+                if w is not self:
+                    w._close_if_empty()
 
     def _need_ocrmypdf(self):
         if dialogs.ocrmypdf_available():
@@ -1842,7 +1931,8 @@ class MainWindow(QMainWindow):
         it is. False if the user would rather not go on."""
         r = QMessageBox.question(self, "Unapplied redactions",
                                  f"Some content is marked for redaction but not yet removed. Make a redacted copy, "
-                                 f"and {doing} that instead? The original stays as it is.",
+                                 f"and {doing} that instead? " + self._carried_note(self.tab)
+                                 + "The original stays as it is.",
                                  QMessageBox.Yes | QMessageBox.Cancel)
         if r == QMessageBox.Yes:
             self.redacted_copy(self.tab)
@@ -1889,10 +1979,21 @@ class MainWindow(QMainWindow):
             return
         r = QMessageBox.question(self, "Save Redacted Copy",
                                  f"Save a copy with the content under {n} marked area(s) removed for good? "
-                                 "Text, images and drawings beneath the marks are deleted, not just covered. "
-                                 "The original stays as it is.")
+                                 "Text, images, drawings, form fields and annotations beneath the marks are "
+                                 "deleted, not just covered. " + self._carried_note(t) + "The original stays as it is.")
         if r == QMessageBox.Yes:
             self.save_redacted_copy(t)
+
+    def _carried_note(self, t):
+        """A sentence on what else a redacted copy of tab t will leave out, if the document has any of it."""
+        props, bookmarks, files = carried(t.pdoc.doc)
+        parts = (["its properties (title, author)"] if props else []) \
+            + ([f"its {bookmarks} bookmark{'s' if bookmarks != 1 else ''}"] if bookmarks else []) \
+            + ([f"its {files} attached file{'s' if files != 1 else ''}"] if files else [])
+        if not parts:
+            return ""
+        listed = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+        return f"The copy also leaves out the document's {listed[4:]}, which could repeat what is redacted. "
 
     def redacted_copy(self, t):
         """Open a copy of tab t with its marked content removed, in a new tab beside it."""

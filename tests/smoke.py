@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMenu, QMessag
 if not os.environ.get("KOSMOSPDF_TEST_INSTALLED"):   # set when testing an installed build (e.g. the Flatpak)
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from kosmospdf import dialogs, pageview, renderer, window  # noqa: E402
-from kosmospdf.core import PdfDocument, pages_mime  # noqa: E402
+from kosmospdf.core import PdfDocument, annot_of, pages_mime  # noqa: E402
 
 OUT = sys.argv[1]
 SAMPLES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "samples")
@@ -2535,6 +2535,185 @@ _app.SOCKET_PATH = _real_socket_path
 check("of two launches at the same moment, only one goes on to start the app; the other waits for it",
       _got == (True, False) and _after is True, str(_got))
 
+# --- 0.6.3: the open items and the second pass of the review ---------------------------------------------------------
+from kosmospdf import core as _core  # noqa: E402
+
+
+def _spots(page):
+    return [(c["c"], round(c["bbox"][0], 1)) for b in page.get_text("rawdict")["blocks"] for ln in b.get("lines", [])
+            for sp in ln["spans"] for c in sp["chars"] if not c["c"].isspace()]
+
+
+# MuPDF leaves the rest of a line one character to the left of where it was; it is put back.
+_d = fitz.open(); _pg = _d.new_page()
+_pg.insert_text((72, 100), "The witness SECRETNAME was sworn and SECRETNAME testified", fontsize=12, fontname="tiro")
+_pg.insert_text((72, 120), "Another line stays exactly where it was", fontsize=12, fontname="tiro")
+_was = [x for x in _spots(_pg)]
+_marks = _pg.search_for("SECRETNAME")
+_gone = {n for n, (c, x) in enumerate(_was) if any(m.x0 - 0.5 <= x < m.x1 - 0.5 for m in _marks) and n < 60}
+_core.redact_page(_pg, _marks, "black")
+_now = _spots(_pg)
+_left = [x for n, x in enumerate(_was) if not ("".join(c for c, _ in _was[max(0, n - 9):n + 10]).find("SECRETNAME") >= 0
+                                                 and any(m.x0 - 0.5 <= x[1] < m.x1 for m in _marks) and n < 48)]
+check("after a word is redacted, the words after it on the line stand exactly where they did",
+      len(_now) == len(_left) and all(a[0] == b[0] and abs(a[1] - b[1]) < 0.3 for a, b in zip(_left, _now))
+      and "SECRETNAME" not in _pg.get_text(), f"{len(_now)} {len(_left)} {[(a, b) for a, b in zip(_left, _now) if abs(a[1] - b[1]) >= 0.3][:2]}")
+
+# A file that opens without a password but restricts what may be done keeps its restrictions.
+_own = os.path.join(OUT, "restricted-063.pdf")
+_d = fitz.open(); _d.new_page().insert_text((72, 100), "restricted")
+_d.save(_own, encryption=fitz.PDF_ENCRYPT_AES_256, owner_pw="boss", permissions=int(fitz.PDF_PERM_PRINT | fitz.PDF_PERM_ACCESSIBILITY))
+_perm = fitz.open(_own).permissions
+w.open_files([_own]); _ot = w.tab; pump()
+_ot.pdoc.rotate([0], 90); w.save(_ot)
+_e = fitz.open(_own)
+check("a file with restrictions but no password to open it is saved with the same restrictions",
+      not _e.needs_pass and _e.permissions == _perm and bool(_e.metadata.get("encryption")) and _e[0].rotation == 90, f"{_e.permissions} {_perm}")
+w.close_tab(_ot)
+
+# A redacted copy leaves out what the document carries beside its pages.
+_d = fitz.open()
+for _n in range(2): _d.new_page().insert_text((72, 100), f"Page {_n} names SECRETNAME")
+_d.set_metadata({"title": "Doe v. Roe - SECRETNAME.docx", "author": "J. Doe"})
+_d.set_toc([[1, "Deposition of SECRETNAME", 1]]); _d.embfile_add("original.txt", b"SECRETNAME unredacted")
+_m = PdfDocument(fitz.open("pdf", _d.tobytes()), title="carried.pdf")
+_core.mark_redaction(_m.doc[0], _m.doc[0].search_for("SECRETNAME")[0])
+_cp = os.path.join(OUT, "carried-063.pdf"); _m.redacted_copy().save(_cp)
+_e = fitz.open(_cp)
+_raw = b"".join((_e.xref_stream(x) or b"") + _e.xref_object(x).encode() for x in range(1, _e.xref_length()) if x not in _e[1].get_contents())
+check("a redacted copy leaves out the document's title and author, its bookmarks and its attached files",
+      _core.carried(_e) == (False, 0, 0) and b"SECRETNAME" not in _raw and _core.carried(_m.doc) == (True, 1, 1), str(_core.carried(_e)))
+_asked = []
+_real_question = QMessageBox.question
+QMessageBox.question = staticmethod(lambda *a, **k: (_asked.append(a[2]), QMessageBox.No)[1])
+_ct = w.add_doc(_m); pump(); w.apply_redactions()
+QMessageBox.question = _real_question
+check("and the prompt says so before the copy is made", len(_asked) == 1 and "1 bookmark" in _asked[0] and "1 attached file" in _asked[0]
+      and "properties" in _asked[0], _asked[0] if _asked else "")
+_m.modified = False; w.close_tab(_ct)
+
+# A file lent by the document portal (the Flatpak, outside the home folder): only its own name is written.
+_lent_dir = os.path.join(OUT, "lent-063"); shutil.rmtree(_lent_dir, ignore_errors=True); os.makedirs(_lent_dir)
+_lent = os.path.join(_lent_dir, "Contract")
+_d = fitz.open(); _d.new_page().insert_text((72, 100), "lent"); _m = PdfDocument(fitz.open("pdf", _d.tobytes()), title="Contract.pdf")
+_real_portal = _core.in_portal
+_core.in_portal = window.in_portal = lambda path: os.path.dirname(os.path.realpath(path)) == os.path.realpath(_lent_dir)
+_names = []
+_real_replace2 = os.replace
+os.replace = lambda src, dst, *a, **k: (_names.append(dst), _real_replace2(src, dst, *a, **k))[1]
+_real_save_name = QFileDialog.getSaveFileName
+QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (_lent, ""))
+_lt = w.add_doc(_m); pump(); _ok = w.save_as(_lt)
+QFileDialog.getSaveFileName = _real_save_name
+os.replace = _real_replace2
+_core.in_portal = window.in_portal = _real_portal
+check("a file lent by the document portal is saved under exactly the name lent, with nothing written beside it",
+      _ok is True and os.listdir(_lent_dir) == ["Contract"] and fitz.open(_lent, filetype="pdf")[0].get_text().strip() == "lent"
+      and not any(os.path.dirname(n) == _lent_dir for n in _names), f"{os.listdir(_lent_dir)} {_names}")
+check("the portal's folder is told from an ordinary one", _core.in_portal("/run/user/1000/doc/1a2b3c/Contract.pdf")
+      and not _core.in_portal(os.path.join(OUT, "x.pdf")))
+w.close_tab(_lt)
+
+# --- the page view
+_pv = os.path.join(OUT, "view-063.pdf")
+_d = fitz.open(); _pg = _d.new_page(width=1600, height=800)
+for _n in range(3): _pg.insert_text((72, 100 + _n * 13.8), f"Highlight line {_n} of three", fontsize=12)
+_pg.insert_text((1400, 400), "FARRIGHT", fontsize=12)
+_sq = _pg.add_rect_annot(fitz.Rect(300, 300, 400, 350)); _sq.set_border(width=4); _sq.update(); _sqx = _sq.xref
+_d.new_page(width=1600, height=800)
+_d.save(_pv)
+w.open_files([_pv]); _vt = w.tab; _vv = _vt.view; pump()
+for _n in range(3):
+    _vv.add_highlight(0, [_vv.pdoc.doc[0].search_for(f"Highlight line {_n} of three")[0]])
+_vv.erase_highlights(0, [_vv.pdoc.doc[0].search_for("Highlight line 1 of three")[0]])
+check("erasing the highlight on one line leaves the highlights on the lines above and below",
+      len(list(_vv.pdoc.doc[0].annots(types=[fitz.PDF_ANNOT_HIGHLIGHT]))) == 2)
+_vv.set_zoom(3.0); pump()
+_vv.find("FARRIGHT"); _vv.find_more(5); _vv.find_step(1); pump()
+_at, _bar = _vv.to_canvas(*_vv.find_hits[0][:1], _vv.find_hits[0][1][0]), _vv.horizontalScrollBar()
+check("Find scrolls sideways to a match that is off to the right of a wide page",
+      _bar.value() <= _at.left() and _at.right() <= _bar.value() + _vv.viewport().width(), f"{_at} {_bar.value()}")
+_vv.set_zoom(1.0); pump()
+def _rect_of(xref):
+    page = _vv.pdoc.doc[0]             # (an annotation lives only as long as its page object)
+    return fitz.Rect(annot_of(page, xref).rect)
+
+
+_size = lambda: [round(v) for v in _rect_of(_sqx)]
+_s0 = _size()
+for _n in range(4):
+    _vv.sel_annot = (0, _sqx); _vv.move_annot(0, QPointF(10, 10))
+_s1 = _size()
+check("a bordered box from another program keeps its size however often it is moved",
+      (_s1[2] - _s1[0], _s1[3] - _s1[1]) == (_s0[2] - _s0[0], _s0[3] - _s0[1]) and _s1[0] - _s0[0] == 40 and _s1[1] - _s0[1] == 40, f"{_s0} {_s1}")
+_vv.sel_annot = (0, _sqx); _vv.move_annot(0, QPointF(0, 5000))
+check("an annotation dragged past the edge of its page stays on the page", _size()[3] <= 800 and _size()[1] > 600, str(_size()))
+_core.mark_redaction(_vv.pdoc.doc[0], fitz.Rect(500, 300, 600, 330)); _vv.pdoc.edited([0])
+_rx = next(_vv.pdoc.doc[0].annots(types=[fitz.PDF_ANNOT_REDACT])).xref
+_vt.pdoc.set_modified(False); _vv.sel_annot = (0, _rx); _vv.move_annot(0, QPointF(0, 50))
+check("a redaction mark can be moved, and the move counts as a change",
+      _vt.pdoc.modified and round(_rect_of(_rx).y0) == 350)
+_vv.start_typewriter(0, fitz.Point(100, 500)); _vv.editor.setPlainText("“Smart” — quote’s • end")
+_ed = _vv.editor; _x0 = _ed.anchor.x() - _vv.page_rects[0].left()
+_vv.set_zoom(2.0); pump()
+check("a note being typed stays on its spot of the page when the zoom changes",
+      _vv.editor is _ed and abs((_ed.anchor.x() - _vv.page_rects[0].left()) - 2 * _x0) < 2 and abs(_ed.font_px - 2 * _vv.font_size) < 0.01)
+_vv.finish_editing(); _vv.set_zoom(1.0); pump()
+_pg0 = _vv.pdoc.doc[0]
+_note = next(a for a in _pg0.annots(types=[fitz.PDF_ANNOT_FREE_TEXT]))
+check("a note with curly quotes, a dash and a bullet gets a box wide enough for all of it",
+      _note.rect.width >= fitz.Font("helv").text_length("“Smart” — quote’s • end", _vv.font_size), str(_note.rect.width))
+_vv.go_to_page(1); pump(); _vt.pdoc.delete_pages([1]); pump()
+check("deleting the last page while it is the current one leaves the current page on the document", _vv.current_page == 0)
+_before = (_vt.pdoc.modified, len(_vt.pdoc._undo)); _vt.pdoc.modified = False; _vt.pdoc.delete_pages([])
+check("deleting no pages is not a change", _vt.pdoc.modified is False and len(_vt.pdoc._undo) == _before[1])
+_vv.finish_editing(); _vt.pdoc.modified = False
+w.close_tab(_vt)
+
+# --- the window
+_amp = os.path.join(OUT, "Smith&Jones-063.pdf"); _d = fitz.open(); _d.new_page(); _d.save(_amp)
+w.open_files([_amp]); _at2 = w.tab; pump()
+check("an ampersand in a file's name shows in its tab", w.tabs.tabText(w.tabs.indexOf(_at2)) == "Smith&&Jones-063.pdf")
+w.close_tab(_at2)
+_zero = os.path.join(OUT, "zero-063.pdf")
+with open(_zero, "wb") as _f:
+    _f.write(b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\n"
+             b"trailer<</Root 1 0 R/Size 3>>\n%%EOF\n")
+_warned = []
+_real_warning = QMessageBox.warning
+QMessageBox.warning = staticmethod(lambda *a, **k: _warned.append(a[2]))
+_count = w.tabs.count(); w.open_files([_zero]); pump()
+check("a PDF with no pages is refused with a message, not opened", w.tabs.count() == _count and len(_warned) == 1, str(_warned))
+# OCR that can't be started ends with a message; the dialog doesn't stay up for good.
+_warned.clear()
+_path, os.environ["PATH"] = os.environ.get("PATH", ""), ""
+_job = window.ExternalJob(w, t, [], "OCR"); w.jobs.add(_job)
+os.environ["PATH"] = _path
+_until = time.monotonic() + 10
+while not _job.over and time.monotonic() < _until:
+    app.processEvents(); time.sleep(0.01)
+check("if the OCR program can't be started, the job ends and says so",
+      _job.over and _job not in w.jobs and not _job.dlg.isVisible() and len(_warned) == 1 and "could not be started" in _warned[0]
+      and not os.path.exists(_job.tmp.name), str(_warned))
+QMessageBox.warning = _real_warning
+# Cancel while quitting leaves every tab open, the ones already answered for too.
+_w2 = window.MainWindow(); window.WINDOWS.append(_w2) if _w2 not in window.WINDOWS else None
+for _n in range(2):
+    _d = fitz.open(); _d.new_page(); _w2.add_doc(PdfDocument(fitz.open("pdf", _d.tobytes()), title=f"quit {_n}.pdf")).pdoc.set_modified(True)
+_answers = [QMessageBox.Discard, QMessageBox.Cancel]
+QMessageBox.question = staticmethod(lambda *a, **k: _answers.pop(0))
+_w2.close(); pump()
+QMessageBox.question = _real_question
+check("Cancel part-way through quitting leaves every tab open, the earlier ones too",
+      _w2.tabs.count() == 2 and all(tb.pdoc.modified and not tb.pdoc.doc.is_closed for tb in _w2.doc_tabs()) and not _answers)
+for _tb in _w2.doc_tabs(): _tb.pdoc.modified = False
+_w2.close(); pump()
+# A WebP picture, which MuPDF can't read itself.
+from PySide6.QtGui import QImageWriter as _QIW  # noqa: E402
+if b"webp" in [bytes(f) for f in _QIW.supportedImageFormats()]:
+    _webp = os.path.join(OUT, "picture-063.webp"); _im = QImage(300, 200, QImage.Format_RGB32); _im.fill(0x2060c0); _im.save(_webp)
+    check("a WebP picture opens as a page", _core.image_to_pdf(_webp, "Letter").page_count == 1)
+
 w.tabs.setCurrentWidget(t)
 pump(200)
 w.grab().save(os.path.join(OUT, "04-final.png"))
@@ -2624,6 +2803,28 @@ if renderer.WORKERS:
     _v._cache.clear(); _v._newest.clear(); _v.canvas.repaint(); pump()
     check("closing a tab while its thumbnails are being drawn leaves the next tab's pages drawing as usual",
           _v._render_key(_v._visible_pages()[0]) in _v._cache and _slt.pdoc.uid not in _svc.docs and not _svc.busy())
+    # A helper stuck on one page is replaced, and that page is drawn here from then on.
+    if sys.platform != "win32":
+        import signal as _signal
+        _v._cache.clear(); _v._newest.clear(); _v.canvas.repaint()
+        _until = time.monotonic() + 5
+        while not any(x.job for x in _svc.workers) and time.monotonic() < _until:
+            _v._cache.clear(); _v._newest.clear(); _v.canvas.repaint(); app.processEvents()
+        _stuck = [x for x in _svc.workers if x.job]
+        for _x in _stuck: os.kill(_x.proc.pid, _signal.SIGSTOP)
+        _keys = [x.job[4] for x in _stuck]
+        _hang, renderer.HANG = renderer.HANG, 0.5
+        _svc._watchdog.setInterval(100)
+        _until = time.monotonic() + 15
+        while time.monotonic() < _until and not (all(x.gone for x in _stuck) and len(_svc._alive()) >= len(_stuck)
+                                                 and all(x.connected for x in _svc._alive())):
+            app.processEvents(); time.sleep(0.01)
+        renderer.HANG = _hang; _svc._watchdog.setInterval(2000)
+        pump()
+        check("a helper stuck on a page is ended and replaced, and that page is drawn in the window's process",
+              bool(_stuck) and all(x.gone and x.proc.poll() is not None for x in _stuck) and len(_svc._alive()) >= 1
+              and all(k in _svc.docs[_v.pdoc.uid].failed for k in _keys) and _v.picture(_v._visible_pages()[0])[1],
+              f"{len(_stuck)} stuck, {len(_svc._alive())} alive")
     # Without the helpers (they couldn't start, or died), everything is drawn as before.
     _svc.shutdown(); pump()
     _v._cache.clear(); _v._newest.clear()

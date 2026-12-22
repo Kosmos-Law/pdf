@@ -56,6 +56,16 @@ def highlight_rects(annot):
     return [fitz.Quad(v[k:k + 4]).rect for k in range(0, len(v) - 3, 4)] or [annot.rect]
 
 
+def _helv():
+    global _HELV
+    if _HELV is None:
+        _HELV = fitz.Font("helv")
+    return _HELV
+
+
+_HELV = None
+
+
 def movable(annot_type):
     """Annotations the select tool can drag about. (A function rather than a set, so
     importing this module doesn't load PyMuPDF; see app.defer_import.)"""
@@ -473,6 +483,14 @@ class PageCanvas(QWidget):
         if not self.view.key_release(e):
             super().keyReleaseEvent(e)
 
+    def focusOutEvent(self, e):
+        # The release of a held Space goes to whatever has the focus by then, so the borrowed
+        # hand would stay until Space was pressed again.
+        if self.view._space_pan:
+            self.view._space_pan = False
+            self.view._update_cursor(self.mapFromGlobal(QCursor.pos()))
+        super().focusOutEvent(e)
+
 
 class PageView(QScrollArea):
     current_page_changed = Signal(int)
@@ -554,6 +572,7 @@ class PageView(QScrollArea):
         self.find_hits = []
         self.find_index = -1
         self._find_pattern = None
+        self._find_pages = []
         self._chars.clear()
         self.relayout()
         self.canvas.update()
@@ -604,6 +623,17 @@ class PageView(QScrollArea):
         if rects:
             keep = min(keep, len(rects) - 1)
             self.verticalScrollBar().setValue(rects[keep].top() - MARGIN + int(frac * rects[keep].height()))
+        if self._current > max(0, len(rects) - 1):      # the last page was deleted while it was the current one
+            self._current = max(0, len(rects) - 1)
+            self.current_page_changed.emit(self._current)
+        ed = self.editor
+        if ed is not None and ed.page_index < len(rects):
+            # A note being typed stays on its spot of the page through a zoom or a new layout.
+            r = rects[ed.page_index]
+            ed.page_rect, ed.zoom = QRectF(r), self.zoom
+            ed.anchor = QPointF(r.left() + ed.vis_pt.x * self.zoom, r.top() + ed.vis_pt.y * self.zoom)
+            ed.set_font_px(ed.font_size * self.zoom)
+            ed.place()
         self.zoom_changed.emit(self.zoom)
 
     def _scroll_fraction(self):
@@ -1293,6 +1323,8 @@ class PageView(QScrollArea):
 
     def select_all_on_page(self):
         i = self._current
+        if i >= self.pdoc.page_count:
+            return
         chars = self.chars(i)
         if chars:
             self.sel = (i, 0, len(chars) - 1)
@@ -1322,8 +1354,15 @@ class PageView(QScrollArea):
         """xrefs of highlight annotations on page i whose marked areas touch any of rects."""
         page = self._hit_page = self.pdoc.doc[i]
         hits = []
+        def touches(q, r):
+            # A line's rect is as tall as the font's box, which reaches into the lines above
+            # and below: sharing that sliver is not touching. (A click is a point: inside or not.)
+            if r.width < 1 and r.height < 1:
+                return q.contains(r.tl)
+            both = fitz.Rect(q) & fitz.Rect(r)
+            return not both.is_empty and both.height > 0.5 * min(q.height, r.height)
         for a in page.annots(types=[fitz.PDF_ANNOT_HIGHLIGHT]):
-            if any(q.intersects(r) or q.contains(r.tl) for q in highlight_rects(a) for r in rects):
+            if any(touches(q, r) for q in highlight_rects(a) for r in rects):
                 hits.append(a.xref)
         return hits
 
@@ -1411,12 +1450,26 @@ class PageView(QScrollArea):
             return
         vis = annot.rect * page.rotation_matrix
         vis = vis + (offset.x() / self.zoom, offset.y() / self.zoom, offset.x() / self.zoom, offset.y() / self.zoom)
+        # Kept on the page: dropped past its edge (or on another page) it would be out of sight for good.
+        kept = labels.clamp(vis, fitz.Rect(0, 0, page.rect.width, page.rect.height))
         if labels.is_label(annot):
-            # Kept on the page, and moved without the annotation API, which would redraw it (see labels).
-            labels.set_label_rect(page, xref, labels.clamp(vis, fitz.Rect(0, 0, page.rect.width, page.rect.height)))
+            # Moved without the annotation API, which would redraw it (see labels).
+            labels.set_label_rect(page, xref, kept)
+        elif annot.type[0] == fitz.PDF_ANNOT_SQUARE and len(re.findall(r"-?\d*\.?\d+", self.pdoc.doc.xref_get_key(xref, "Rect")[1])) == 4:
+            # Its /Rect alone is shifted, and its drawing goes with it. The annotation API
+            # would draw it afresh, and a bordered box from another program then grows by
+            # the width of its border at every move.
+            shift = fitz.Point(kept.x0 - (vis.x0 - offset.x() / self.zoom), kept.y0 - (vis.y0 - offset.y() / self.zoom))
+            by = shift * fitz.Matrix(page.derotation_matrix.a, page.derotation_matrix.b,
+                                     page.derotation_matrix.c, page.derotation_matrix.d, 0, 0)
+            x0, y0, x1, y1 = (float(v) for v in re.findall(r"-?\d*\.?\d+", self.pdoc.doc.xref_get_key(xref, "Rect")[1]))
+            self.pdoc.doc.xref_set_key(xref, "Rect", f"[{x0 + by.x:g} {y0 - by.y:g} {x1 + by.x:g} {y1 - by.y:g}]")
         else:
-            annot.set_rect(vis * page.derotation_matrix)
-            annot.update()
+            annot.set_rect(kept * page.derotation_matrix)
+            if annot.type[0] == fitz.PDF_ANNOT_REDACT:
+                annot.update(cross_out=False)       # as it was made (see mark_redaction)
+            else:
+                annot.update()
         self.sel_annot = (i, xref)
         self.pdoc.edited([i])
 
@@ -1522,7 +1575,8 @@ class PageView(QScrollArea):
         annot.set_flags(flags | fitz.PDF_ANNOT_IS_HIDDEN)
         self.pdoc.touch([i])
         self.canvas.update()
-        self.start_typewriter(i, vis.tl, annot.info.get("content", ""), fs, annot.xref, flags)
+        text = annot.info.get("content", "").replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+        self.start_typewriter(i, vis.tl, text, fs, annot.xref, flags)
 
     def set_font_size(self, fs):
         """Typewriter font size changed in the toolbar; apply it to an open note too."""
@@ -1592,7 +1646,9 @@ class PageView(QScrollArea):
                 page.delete_annot(old)
         if text.strip():
             lines = text.split("\n")
-            w = max(fitz.get_text_length(l, "helv", fs) for l in lines) + fs
+            # (Measured with the font itself: get_text_length gets curly quotes, dashes and
+            # bullets wrong, the box came out too narrow, and the end of the note was cut off.)
+            w = max(_helv().text_length(l, fs) for l in lines) + fs
             h = len(lines) * fs * 1.25 + fs * 0.5
             vis = fitz.Rect(ed.vis_pt.x, ed.vis_pt.y, ed.vis_pt.x + w, ed.vis_pt.y + h)
             page.add_freetext_annot(vis * page.derotation_matrix, text, fontsize=fs, fontname="helv",
@@ -1645,4 +1701,8 @@ class PageView(QScrollArea):
         i, rects = self.find_hits[self.find_index]
         vr = rects[0] * self.pdoc.doc[i].rotation_matrix
         self.go_to_page(i, vr.y0)
+        # Sideways as well, when the page is wider than the window and the match is out of view.
+        at, bar, room = self.to_canvas(i, rects[0]), self.horizontalScrollBar(), self.viewport().width()
+        if at.left() < bar.value() + 20 or at.right() > bar.value() + room - 20:
+            bar.setValue(int(at.center().x() - room / 2))
         self.canvas.update()
