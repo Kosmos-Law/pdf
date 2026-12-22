@@ -2249,6 +2249,25 @@ finally:
     updates.latest_release, updates.FlatpakUpdate, updates.FLATPAK_ID, updates.superseded = (
         real_latest, real_flatpak, real_id, real_superseded)
 
+# --- Ctrl+Home and Ctrl+End ---------------------------------------------------------------------------------------
+w.tabs.setCurrentWidget(t)
+w.activateWindow(); pump(100)
+_bar = t.view.verticalScrollBar()
+t.view.canvas.setFocus(); pump()
+QTest.keyClick(w, Qt.Key_End, Qt.ControlModifier); pump()
+_at_end = _bar.value() == _bar.maximum() > 0 and t.view.current_page == t.pdoc.page_count - 1
+QTest.keyClick(w, Qt.Key_Home, Qt.ControlModifier); pump()
+check("Ctrl+End goes to the bottom of the document and Ctrl+Home back to the top",
+      _at_end and _bar.value() == _bar.minimum() and t.view.current_page == 0,
+      f"{_at_end} {_bar.value()} {t.view.current_page} of {t.pdoc.page_count}")
+# In a text box the keys are the box's own, and the document stays where it is.
+QTest.keyClick(w, Qt.Key_End, Qt.ControlModifier); pump()
+w.page_box.setFocus(); w.page_box.setText("12"); pump()
+QTest.keyClick(w.page_box, Qt.Key_Home, Qt.ControlModifier); pump()
+check("typed in a text box, Ctrl+Home leaves the document where it is",
+      _bar.value() == _bar.maximum() > 0, f"{_bar.value()} of {_bar.maximum()}")
+t.view.go_to_end(bottom=False); t.view.canvas.setFocus(); pump()
+
 # --- two scans open at once, each numbering its palette the same way ---------------------------------------------
 # MuPDF's store would give the second file the first one's palette (see core.claim_store).
 def palette_scan(name, paper):

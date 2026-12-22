@@ -680,6 +680,17 @@ class PageView(QScrollArea):
         self._current = i
         self.current_page_changed.emit(i)
 
+    def go_to_end(self, bottom=True):
+        """Scroll to the very bottom of the document (or, with bottom=False, the very top)."""
+        if not self.page_rects:
+            return
+        bar = self.verticalScrollBar()
+        bar.setValue(bar.maximum() if bottom else bar.minimum())
+        i = len(self.page_rects) - 1 if bottom else 0
+        if i != self._current:        # a short last page may not be the one the scroll position alone gives
+            self._current = i
+            self.current_page_changed.emit(i)
+
     # --- coordinates --------------------------------------------------------
     def page_at(self, pos, slack=0):
         for i, r in enumerate(self.page_rects):

@@ -681,6 +681,8 @@ class MainWindow(QMainWindow):
         A("fit_width", "Fit &Width", lambda: self.tab and self.tab.view.set_zoom(fit="width"), "Ctrl+2")
         A("fit_page", "Fit &Page", lambda: self.tab and self.tab.view.set_zoom(fit="page"), "Ctrl+1")
         A("actual", "&Actual Size", lambda: self.tab and self.tab.view.set_zoom(1.0), "Ctrl+0")
+        A("go_top", "&Top of Document", lambda: self.tab and self.tab.view.go_to_end(bottom=False), "Ctrl+Home")
+        A("go_bottom", "&Bottom of Document", lambda: self.tab and self.tab.view.go_to_end(), "Ctrl+End")
         A("thumbs", "&Page Panel", lambda on: self.set_thumbs(on), "F4", tip="Show or hide the page panel (F4)",
           checkable=True).setChecked(dialogs.settings().value("view/thumbs", True, type=bool))
         A("clean", "P&resentation View", lambda on: self.set_clean_view(on), "F8", checkable=True,
@@ -748,7 +750,7 @@ class MainWindow(QMainWindow):
                       "new_window", "close_tab", "quit")),
             ("Open Recent", ()),
             ("Edit", ("undo", "redo", None, "cut", "copy", "paste", "select_all", None, "find", "find_next", "find_prev")),
-            ("View", ("zoom_in", "zoom_out", "fit_width", "fit_page", "actual", None, "thumbs", "clean")),
+            ("View", ("zoom_in", "zoom_out", "fit_width", "fit_page", "actual", None, "go_top", "go_bottom", None, "thumbs", "clean")),
             ("Pages", ("rotate_left", "rotate_right", "rotate_180", None, "cut_pages", "copy_pages", "paste_pages",
                        "delete_pages", None, "extract", "insert_blank", "insert_file", "select_all_pages")),
             ("Tools", ("mode_hand", "mode_select", "mode_highlight", "mode_typewriter", "mode_label", "mode_redact", None,
