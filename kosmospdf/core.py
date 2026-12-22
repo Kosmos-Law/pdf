@@ -85,7 +85,9 @@ def in_portal(path):
     (the Flatpak, for a file outside the home folder: a USB stick, /mnt). Only that one
     name is real there: another name written beside it, a temporary file or the same
     name with ".pdf" added, is accepted and then quietly thrown away."""
-    return bool(re.match(r"/run/user/\d+/doc/", os.path.realpath(path)))
+    # (Inside the sandbox /run/user/<uid>/doc is a link to /run/flatpak/doc.)
+    lent = re.compile(r"/run/(?:user/\d+|flatpak)/doc/")
+    return bool(lent.match(os.path.abspath(path)) or lent.match(os.path.realpath(path)))
 
 
 def disk_stamp(path):

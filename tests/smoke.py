@@ -1010,7 +1010,11 @@ def send_to_running(files, token=None):
 
 check("handoff reaches the running instance", send_to_running(["/a.pdf", "/b.pdf"]) and (pump(30) or True)
       and received == [(["/a.pdf", "/b.pdf"], None)], str(received))
-send_to_running(["/c.pdf"], token="wayland-token-123"); pump(30)
+send_to_running(["/c.pdf"], token="wayland-token-123")
+for _ in range(200):          # (it arrives by way of a thread)
+    pump(5)
+    if len(received) > 1:
+        break
 check("on Wayland, the launch's activation token goes along with the files",
       received[-1] == (["/c.pdf"], "wayland-token-123"), str(received[-1]))
 import json as _json  # noqa: E402
@@ -3070,6 +3074,7 @@ check("a file lent by the document portal is saved under exactly the name lent, 
       _ok is True and os.listdir(_lent_dir) == ["Contract"] and fitz.open(_lent, filetype="pdf")[0].get_text().strip() == "lent"
       and not any(os.path.dirname(n) == _lent_dir for n in _names), f"{os.listdir(_lent_dir)} {_names}")
 check("the portal's folder is told from an ordinary one", _core.in_portal("/run/user/1000/doc/1a2b3c/Contract.pdf")
+      and _core.in_portal("/run/flatpak/doc/1a2b3c/Contract.pdf")
       and not _core.in_portal(os.path.join(OUT, "x.pdf")))
 w.close_tab(_lt)
 
