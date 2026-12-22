@@ -39,6 +39,11 @@
     <color type="primary" scheme_preference="dark">#2e3440</color>
   </branding>
   <releases>
+    <release version="0.6.2" date="2026-12-22">
+      <description>
+        <p>Scrolling through a scanned document no longer halts as each page comes into view. Pages and thumbnails are now drawn in the background, and the next pages are drawn before they are reached. A page that isn't ready yet shows blank for a moment.</p>
+      </description>
+    </release>
     <release version="0.6.1" date="2026-12-22">
       <description>
         <p>With two scanned documents open in tabs, a page of one could be drawn in the other's colours: black or dark grey, with the text barely showing. Each page is now drawn in its own file's colours.</p>
