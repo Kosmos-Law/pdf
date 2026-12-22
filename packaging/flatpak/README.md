@@ -35,7 +35,10 @@ without the theme, Kosmos PDF falls back to a dark Kosmos palette.)
 2. Run `tools/flatpak_publish.sh`. It builds at low priority, adds the build to the
    signed repository and refreshes the `.flatpakref`/`.flatpakrepo` files in
    `~/.cache/kosmospdf-flatpak/site/`. The first build compiles the OCR engine and
-   Ghostscript (about 15 minutes); later builds reuse them (about 2 minutes).
+   Ghostscript (about 15 minutes); later builds reuse them (about 2 minutes). It then
+   runs the test suite inside the built Flatpak, and only if that passes writes
+   `kosmospdf.tested` there (the build's version and git commit); the deploy script
+   refuses to copy a build that has no such file.
 3. `tools/flatpak_deploy.sh dev` copies that build to the dev server
    (https://darmok.link/flatpak/). To try it there before it reaches users:
    `flatpak install --user https://darmok.link/flatpak/kosmospdf.flatpakref` on a

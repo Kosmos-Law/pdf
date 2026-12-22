@@ -410,7 +410,7 @@ class DocTab(QWidget):
         self.status(f"Inserted {len(new)} page(s).")
 
     def insert_files(self, files, at):
-        size = dialogs.settings().value("images/page_size", "Letter")
+        size = dialogs.setting("images/page_size", "Letter")
         size = "Image" if size.startswith("Image") else size
         done = 0
         for f in files:
@@ -1514,7 +1514,7 @@ class MainWindow(QMainWindow):
                 continue
             try:
                 if is_image(path):
-                    pdoc = PdfDocument(load_any(path, dialogs.settings().value("images/page_size", "Letter")),
+                    pdoc = PdfDocument(load_any(path, dialogs.setting("images/page_size", "Letter")),
                                        title=os.path.splitext(os.path.basename(path))[0] + ".pdf")
                     pdoc.set_modified(True)
                 else:

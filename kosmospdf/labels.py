@@ -26,6 +26,7 @@ written straight into the PDF objects, and a move edits the ``/Rect`` entry dire
 import json
 import os
 import re
+import secrets
 from collections import OrderedDict
 
 import pymupdf as fitz
@@ -37,7 +38,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QColorDialo
                                QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPushButton,
                                QRadioButton, QVBoxLayout, QWidget)
 
-from .core import claim_store, load_any
+from .core import claim_store, in_portal, load_any
 from .dialogs import FileList, PDFS_AND_IMAGES, POSITIONS, settings as app_settings
 
 # These two keep the app's former name (Kosmic PDF): they are saved inside every labelled
@@ -311,8 +312,8 @@ def remembered(settings):
     params = dict(DEFAULTS)
     for key in ("caption", "designation", "color"):
         params[key] = settings.value(f"label/{key}", params[key])
-    params["width"] = float(settings.value("label/width", params["width"]))
-    params["height"] = float(settings.value("label/height", params["height"]))
+    params["width"] = _number(settings, "label/width", params["width"])
+    params["height"] = _number(settings, "label/height", params["height"])
     return params
 
 
@@ -565,6 +566,15 @@ def corner_rect(page, params, position, margin):
     return clamp(fitz.Rect(x, y, x + w, y + h), fitz.Rect(0, 0, W, H))
 
 
+def _number(settings, key, default):
+    """A saved number, or the default if what is saved isn't one (a damaged settings file)."""
+    try:
+        v = float(settings.value(key, default))
+    except (TypeError, ValueError):
+        return float(default)
+    return v if 0 < v < 1e6 else float(default)
+
+
 def label_file(src, dst, params, position, margin):
     """Label one file into dst (a path to write): the label its first page already has is
     changed to params in place; otherwise one goes in the given corner of that page. Any
@@ -580,7 +590,14 @@ def label_file(src, dst, params, position, margin):
             update_label(page, own, params)
         else:
             add_label(page, corner_rect(page, params, position, margin), params)
-    doc.save(dst, garbage=3, deflate=True)
+    if doc.metadata.get("encryption"):
+        # A file that opens without a password but restricts what may be done with it keeps
+        # its restrictions (as PdfDocument.save does, and for the same reason gets a new
+        # owner's password: the old one isn't known).
+        doc.save(dst, garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="",
+                 owner_pw=secrets.token_urlsafe(24), permissions=doc.permissions)
+    else:
+        doc.save(dst, garbage=3, deflate=True)
     doc.close()
     return had
 
@@ -596,6 +613,10 @@ def label_files(files, targets, params, position, margin, in_place=False, progre
     of it, since the PDF is no substitute for the original. Every file is written to a temporary
     name first and nothing is replaced until all have succeeded, so a failure midway
     leaves the files as they were. Returns [(target, designation, was already labelled)]."""
+    if in_place and any(in_portal(f) for f in files):
+        # (The Flatpak, for files outside the home folder: the new names would be written and then lost.)
+        raise ValueError("These files are lent to the app one by one, so it can't rename them where they are. "
+                         "Label them into a folder instead.")
     temps, done, designation = [], [], params["designation"]
     try:
         for k, (src, dst) in enumerate(zip(files, targets)):
@@ -718,7 +739,7 @@ class LabelFilesDialog(QDialog):
         self.position = QComboBox()
         self.position.addItems(POSITIONS)
         self.position.setCurrentText(self.settings.value("label_files/position", "Bottom right"))
-        self.margin = QDoubleSpinBox(minimum=0, maximum=144, value=float(self.settings.value("label_files/margin", DEFAULT_MARGIN)),
+        self.margin = QDoubleSpinBox(minimum=0, maximum=144, value=_number(self.settings, "label_files/margin", DEFAULT_MARGIN),
                                      suffix=" pt")
         self.margin.setToolTip("From the page's edge, for a label that is being added")
         position_row = QHBoxLayout()
