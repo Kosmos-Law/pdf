@@ -13,6 +13,7 @@ import secrets
 import socket
 import sys
 import tempfile
+import time
 import types
 
 from . import __version__
@@ -124,6 +125,48 @@ def defer_import(name):
     after the window is on screen."""
     if name not in sys.modules and importlib.util.find_spec(name):
         sys.modules[name] = DeferredModule(name)
+
+
+class LaunchLock:
+    """Held by a launch from when it finds no running copy until it is listening for later
+    launches itself. Without it, several launches at once (some PDFs opened together with
+    the app not yet running) would each find no running copy and each become one, and the
+    same file could then be open, and saved, in two of them."""
+
+    def __init__(self):
+        self.file = None
+        try:
+            os.makedirs(os.path.dirname(SOCKET_PATH), exist_ok=True)
+            self.file = open(SOCKET_PATH + ".lock", "a+")
+        except OSError:
+            pass
+
+    def acquire(self):
+        """True if the lock is now held (or can't be used at all); False if another launch has it."""
+        if self.file is None:
+            return True
+        try:
+            if WINDOWS:
+                import msvcrt
+                self.file.seek(0)
+                msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+        except Exception:           # no such locking here: go on without it
+            self.release()
+            return True
+
+    def release(self):
+        if self.file is not None:
+            try:
+                self.file.close()
+            except OSError:
+                pass
+            self.file = None
 
 
 class InstanceServer:
@@ -267,9 +310,24 @@ def main():
         return label_main(args[1:])
     files = [os.path.abspath(a) for a in sys.argv[1:] if not a.startswith("-")]
     # --new-instance runs on its own, without taking over the running copy's socket.
-    if "--new-instance" not in sys.argv and send_to_running(files, os.environ.get("XDG_ACTIVATION_TOKEN")):
-        finish_startup_notification()
-        return 0
+    lock = None
+    if "--new-instance" not in sys.argv:
+        token = os.environ.get("XDG_ACTIVATION_TOKEN")
+        handed = send_to_running(files, token)
+        if not handed:
+            # No copy is running. If another launch is starting up, wait until it listens
+            # and hand the files to it; otherwise this launch is the one that starts up.
+            lock = LaunchLock()
+            give_up = time.monotonic() + 15
+            while not handed and not lock.acquire() and time.monotonic() < give_up:
+                time.sleep(0.1)
+                handed = send_to_running(files, token)
+            handed = handed or send_to_running(files, token)     # it may have begun listening just before the lock was got
+        if handed:
+            if lock:
+                lock.release()
+            finish_startup_notification()
+            return 0
 
     # Qt and the app's modules are loaded only now, so a handoff above is quick.
     add_bundled_tools()
@@ -290,9 +348,16 @@ def main():
     from .dialogs import TermsDialog, carry_over_settings, terms_accepted
     carry_over_settings()
     if not terms_accepted() and not TermsDialog().exec():
+        if lock:
+            lock.release()
         return 0
     if "--new-instance" not in sys.argv:
-        app.instance_server = InstanceServer(open_from_another_launch)   # lives as long as the app
+        try:
+            app.instance_server = InstanceServer(open_from_another_launch)   # lives as long as the app
+        except OSError:             # the app runs all the same, without later launches joining it
+            pass
+    if lock:
+        lock.release()
     win = MainWindow()
     win.show()
     win.open_when_shown(files)

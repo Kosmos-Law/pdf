@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QMenu, QMessag
 
 if not os.environ.get("KOSMOSPDF_TEST_INSTALLED"):   # set when testing an installed build (e.g. the Flatpak)
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from kosmospdf import dialogs, renderer, window  # noqa: E402
+from kosmospdf import dialogs, pageview, renderer, window  # noqa: E402
 from kosmospdf.core import PdfDocument, pages_mime  # noqa: E402
 
 OUT = sys.argv[1]
@@ -2312,6 +2312,229 @@ check("two scans open together are each drawn in their own colours, pages and th
 for _tab in (_dark_tab, _white_tab):
     w.close_tab(_tab)
 
+# --- 0.6.3: redaction removes everything under a mark, and nothing beside it -----------------------------------------
+from kosmospdf import core, labels as _labels, app as _app  # noqa: E402
+from kosmospdf.core import mark_redaction  # noqa: E402
+from kosmospdf.pageview import nearest_char, word_bounds, page_chars  # noqa: E402
+
+
+def _model(doc, **kw):
+    return PdfDocument(fitz.open("pdf", doc.tobytes()), title="t.pdf", **kw)
+
+
+_d = fitz.open(); _pg = _d.new_page(width=612, height=792)
+for _n, _line in enumerate(["First line keeps this text", "Second has SECRETNAME inside it", "Third line also stays whole"]):
+    _pg.insert_text((72, 100 + _n * 13.8), _line, fontsize=12, fontname="tiro")
+_wd = fitz.Widget(); _wd.field_name = "ssn"; _wd.field_type = fitz.PDF_WIDGET_TYPE_TEXT
+_wd.rect = fitz.Rect(72, 200, 250, 220); _wd.field_value = "123-45-6789"; _pg.add_widget(_wd)
+_pg.add_ink_annot([[(72, 270), (120, 250), (160, 280), (200, 255)]])
+_sh = _pg.new_shape(); _sh.draw_polyline([(100 + 4 * k, 350 + (10 if k % 2 else -10)) for k in range(40)])
+_sh.finish(color=(0, 0, 1), width=1); _sh.commit()                      # a signature, running on to x=256
+_sh = _pg.new_shape()
+for _y in (450, 470): _sh.draw_line((72, _y), (540, _y))
+_sh.finish(color=(0, 0.5, 0), width=0.5); _sh.commit()                  # a table's rules
+_pg.insert_text((80, 464), "cell 987-65-4321", fontsize=10)
+_m = _model(_d); _mp = _m.doc[0]
+for _r in (_mp.search_for("SECRETNAME")[0], fitz.Rect(70, 195, 255, 225), fitz.Rect(70, 245, 205, 285),
+           fitz.Rect(95, 335, 250, 365), _mp.search_for("987-65-4321")[0]):
+    mark_redaction(_mp, _r)
+_copy = _m.redacted_copy("black")
+_cpath = os.path.join(OUT, "redacted-063.pdf"); _copy.save(_cpath)
+_rd = fitz.open(_cpath); _rp = _rd[0]; _txt = _rp.get_text()
+_cols = [d["color"] for d in _rp.get_drawings()]
+check("redacting a word leaves the lines above and below whole",
+      "SECRETNAME" not in _txt and "First line keeps this text" in _txt and "Third line also stays whole" in _txt
+      and "Second has" in _txt and "inside it" in _txt, repr(_txt[:90]))
+check("a filled-in form field under a mark is removed, value and all",
+      not list(_rp.widgets()) and "123-45-6789" not in _txt
+      and not any("123-45-6789" in _rd.xref_object(x) for x in range(1, _rd.xref_length())))
+check("an ink annotation under a mark is removed", not list(_rp.annots()))
+check("a drawing mostly under a mark is removed whole, where it runs past the mark too", (0.0, 0.0, 1.0) not in _cols, _cols)
+check("rules that a mark only crosses stay, and the text under the mark still goes",
+      (0.0, 0.5, 0.0) in _cols and "987-65" not in _txt and "cell" in _txt)
+check("the original is left with its marks and its content", _m.redaction_count() == 5 and "SECRETNAME" in _m.doc[0].get_text())
+
+_d = fitz.open(); _pg = _d.new_page(width=612, height=792)
+_pg.insert_text((200, 300), "SECRETNAME", fontsize=14); _pg.insert_text((200, 500), "other words stay", fontsize=14)
+_pg.set_cropbox(fitz.Rect(50, 80, 500, 700)); _pg.set_rotation(90)
+_m = _model(_d); _mp = _m.doc[0]; _r = _mp.search_for("SECRETNAME")[0]; mark_redaction(_mp, _r)
+_vis = _r * _mp.rotation_matrix
+_rp = _m.redacted_copy("black").doc[0]; _px = _rp.get_pixmap()
+check("on a page both turned and cropped, the box is drawn where the redacted text was",
+      _px.pixel(int((_vis.x0 + _vis.x1) / 2), int((_vis.y0 + _vis.y1) / 2)) == (0, 0, 0)
+      and "other words stay" in _rp.get_text() and "SECRET" not in _rp.get_text() and _rp.rotation == 90)
+
+# OCR with marks unapplied asks first, as PDF/A and Flatten do.
+_asked = []
+_real_ask, _real_need = window.MainWindow._ask_redacted_copy, window.MainWindow._need_ocrmypdf
+window.MainWindow._ask_redacted_copy = lambda self, doing: (_asked.append(doing), False)[1]
+window.MainWindow._need_ocrmypdf = lambda self: True
+_marked = os.path.join(OUT, "marked-063.pdf")
+_d = fitz.open(); _d.new_page().insert_text((72, 100), "Marked SECRETNAME here"); _d.save(_marked)
+w.open_files([_marked]); _mt = w.tab; pump()
+mark_redaction(_mt.pdoc.doc[0], fitz.Rect(100, 85, 200, 105)); _mt.pdoc.edited([0])
+w.ocr()
+window.MainWindow._ask_redacted_copy, window.MainWindow._need_ocrmypdf = _real_ask, _real_need
+check("OCR on a document with unapplied redaction marks offers the redacted copy first, and stops if declined",
+      _asked == ["OCR"] and not w.jobs and _mt.pdoc.redaction_count() == 1)
+
+# A redacted copy can't be saved over its original, nor any file over one open in another tab.
+_warned = []
+_real_save_name, _real_warning = QFileDialog.getSaveFileName, QMessageBox.warning
+QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (_marked, ""))
+QMessageBox.warning = staticmethod(lambda *a, **k: _warned.append(a[2]))
+_rt = w.redacted_copy(_mt); pump()
+_saved_over = w.save_as(_rt)
+check("a redacted copy is not saved over its original, which is open in another tab",
+      _saved_over is False and len(_warned) == 1 and "SECRETNAME" in fitz.open(_marked)[0].get_text())
+# Typed without ".pdf", the name the dialog checked isn't the one written: ask about that one.
+_bare = os.path.join(OUT, "bare-063")
+with open(_bare + ".pdf", "wb") as _f: _f.write(b"an existing file")
+QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (_bare, ""))
+_real_question = QMessageBox.question
+_questions = []
+QMessageBox.question = staticmethod(lambda *a, **k: (_questions.append(a[2]), QMessageBox.No)[1])
+_kept = w.save_as(_rt) is False and open(_bare + ".pdf", "rb").read() == b"an existing file"
+QMessageBox.question = _real_question
+check("Save As with the name typed without .pdf asks before replacing the file of that name", _kept and len(_questions) == 1)
+QFileDialog.getSaveFileName, QMessageBox.warning = _real_save_name, _real_warning
+for _tab in (_rt, _mt):
+    _tab.pdoc.modified = False
+    w.close_tab(_tab)
+
+# --- 0.6.3: saving ------------------------------------------------------------------------------------------------
+_enc = os.path.join(OUT, "locked-063.pdf")
+_d = fitz.open(); _d.new_page().insert_text((72, 100), "protected")
+_d.save(_enc, encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="open", owner_pw="own", permissions=int(fitz.PDF_PERM_PRINT))
+from PySide6.QtWidgets import QInputDialog  # noqa: E402
+_real_text = QInputDialog.getText
+QInputDialog.getText = staticmethod(lambda *a, **k: ("open", True))
+w.open_files([_enc]); _et = w.tab; pump()
+QInputDialog.getText = _real_text
+_perm = _et.pdoc.permissions
+_et.pdoc.rotate([0], 90); _et.pdoc.undo(); _et.pdoc.rotate([0], 90)
+w.save(_et)
+_e = fitz.open(_enc)
+check("a file opened with a password is saved protected by the same password, with the same restrictions",
+      bool(_e.needs_pass) and _e.authenticate("open") == 2 and _e[0].rotation == 90 and _e.permissions == _perm
+      and not fitz.open(_enc).authenticate("wrong"), f"{_et.pdoc.password!r} {_perm}")
+w.close_tab(_et)
+
+_six = os.path.join(OUT, "six-063.pdf")
+_d = fitz.open()
+for _n in range(6): _d.new_page().insert_text((72, 100), f"Page {_n + 1} words here")
+_d.embfile_add("note.txt", b"attached"); _d.set_page_labels([{"startpage": 0, "prefix": "A-", "style": "D", "firstpagenum": 1}])
+_d.save(_six)
+w.open_files([_six]); _st = w.tab; _sv = _st.view; pump()
+_st.pdoc.move_pages([4, 1], 0)
+check("moving pages keeps the document's attachments and page labels, and puts the pages in order",
+      [_st.pdoc.doc[i].get_text().split()[1] for i in range(6)] == ["2", "5", "1", "3", "4", "6"]
+      and _st.pdoc.doc.embfile_count() == 1 and bool(_st.pdoc.doc.get_page_labels()))
+_st.pdoc.delete_pages([0]); pump()
+_pg0 = _st.pdoc.doc[0]             # (an annotation lives only as long as its page object)
+_nx = [_pg0.add_freetext_annot(fitz.Rect(72, 200 + 40 * k, 200, 230 + 40 * k), f"note {k}", fontsize=12).xref for k in range(3)]
+_st.pdoc.edited([0]); pump()
+_sv.sel_annot = (0, _nx[0])
+_keys = [_st.pdoc.key(i) for i in range(5)]
+w.save(_st); pump()
+_sv.canvas.repaint()
+check("saving leaves the open document's pages and annotations numbered as they were",
+      _keys == [_st.pdoc.key(i) for i in range(5)] and _sv.sel_annot == (0, _nx[0]))
+_sv.delete_selected_annot(); pump()
+check("so Delete after a save removes the annotation that was selected, not another",
+      sorted(a.info["content"] for a in _st.pdoc.doc[0].annots()) == ["note 1", "note 2"])
+_st.pdoc.to_bytes()
+check("and the bytes handed to OCR are made from a copy, the open document untouched", _keys[1:] == [_st.pdoc.key(i) for i in range(1, 5)])
+
+# A note still being typed goes into the save; one being edited isn't written hidden.
+_sv.go_to_page(1); pump()
+_sv.start_typewriter(1, fitz.Point(100, 300)); _sv.editor.setPlainText("typed and not yet finished")
+w.save(_st); pump()
+_on_disk = [a.info["content"] for a in fitz.open(_six)[1].annots()]
+check("a note still being typed is part of the save", _on_disk == ["typed and not yet finished"] and _sv.editor is None, str(_on_disk))
+_pg1 = _st.pdoc.doc[1]
+_note = next(_pg1.annots())
+_sv.edit_freetext(1, _note); _sv.editor.setPlainText("typed, then edited")
+w.save(_st); pump()
+_on_disk = [(a.info["content"], bool(a.flags & fitz.PDF_ANNOT_IS_HIDDEN)) for a in fitz.open(_six)[1].annots()]
+check("a note open for editing is saved with its new text, and not hidden", _on_disk == [("typed, then edited", False)], str(_on_disk))
+_sv.start_typewriter(1, fitz.Point(100, 400)); _sv.editor.setPlainText("closing with this open")
+_st.pdoc.settle()
+check("and a note being typed counts as an unsaved change when the tab is closed", _st.pdoc.modified is True)
+w.save(_st)
+
+# Changed on disk by something else since it was opened: ask before replacing that version.
+_st.pdoc.rotate([0], 90)
+with open(_six, "ab") as _f: _f.write(b"\n% another program wrote this\n")
+_questions = []
+QMessageBox.question = staticmethod(lambda *a, **k: (_questions.append(a[2]), QMessageBox.No)[1])
+_declined = w.save(_st) is False and open(_six, "rb").read().endswith(b"wrote this\n")
+QMessageBox.question = _real_question
+check("a file changed on disk by another program is not saved over without asking",
+      _declined and len(_questions) == 1 and "changed by another program" in _questions[0])
+
+# The thumbnail selection follows the pages: after a delete, the pages that moved up aren't selected.
+_st.thumbs.select_pages([1, 3]); pump()
+_st.delete_pages(); pump()
+check("after deleting the selected pages, no other pages are left selected in their place",
+      _st.pdoc.page_count == 3 and _st.thumbs.selected_pages() == [], str(_st.thumbs.selected_pages()))
+_st.thumbs.select_pages([0, 1]); _sv.go_to_page(2); pump()
+_shown = _st.target_pages()
+_st.thumbs.setVisible(False)
+check("with the page panel hidden, a page command means the page in view, not the panel's unseen selection",
+      _shown == [0, 1] and _st.target_pages() == [2])
+_st.thumbs.setVisible(True)
+_st.pdoc.modified = False
+w.close_tab(_st)
+
+# --- 0.6.3: selecting text ------------------------------------------------------------------------------------------
+_d = fitz.open(); _pg = _d.new_page()
+_pg.insert_text((72, 100), "Short line", fontsize=12); _pg.insert_text((72, 113.8), "This is a considerably longer line", fontsize=12)
+_ch = page_chars(_pg)
+_end = nearest_char(_ch, fitz.Point(72 + 160, 96))
+_gap = next(i for i, c in enumerate(_ch) if c[1] == " ")
+check("past the end of a short line, the nearest character is that line's last, not one on the next line",
+      _ch[_end][2] == _ch[0][2] and _ch[_end][1] == "e")
+check("a double-click on the space between two words takes neither word", word_bounds(_ch, _gap) == (_gap, _gap))
+
+# --- 0.6.3: labelling files in place puts everything back if a file can't be replaced --------------------------------
+_ldir = os.path.join(OUT, "labels-063"); shutil.rmtree(_ldir, ignore_errors=True); os.makedirs(_ldir)
+_lfiles = []
+for _name in ("Alpha.pdf", "Bravo.pdf", "Charlie.pdf"):
+    _d = fitz.open(); _d.new_page().insert_text((72, 100), _name); _d.save(os.path.join(_ldir, _name))
+    _lfiles.append(os.path.join(_ldir, _name))
+_before = {f: open(f, "rb").read() for f in _lfiles}
+_LABEL_PARAMS = dict(_labels.DEFAULTS, designation="1")
+_real_replace = os.replace
+def _failing_replace(src, dst, *a, **k):
+    if src.endswith(".kosmospdf-tmp") and "Exhibit 2" in os.path.basename(dst):
+        raise PermissionError("in use by another program")
+    return _real_replace(src, dst, *a, **k)
+_ltargets = _labels.targets_for(_lfiles, "1")
+_lerr = None
+os.replace = _failing_replace
+try:
+    _labels.label_files(_lfiles, _ltargets, _LABEL_PARAMS, "Bottom right", 18.0, in_place=True)
+except PermissionError as _exc:
+    _lerr = _exc
+finally:
+    os.replace = _real_replace
+check("labelling in place that fails part-way leaves every original as it was, and nothing else behind",
+      _lerr is not None and sorted(os.listdir(_ldir)) == ["Alpha.pdf", "Bravo.pdf", "Charlie.pdf"]
+      and all(open(f, "rb").read() == _before[f] for f in _lfiles), str(sorted(os.listdir(_ldir))))
+
+# --- 0.6.3: launches at the same moment ----------------------------------------------------------------------------
+_real_socket_path = _app.SOCKET_PATH
+_app.SOCKET_PATH = os.path.join(OUT, "launch-063.sock")
+_first, _second = _app.LaunchLock(), _app.LaunchLock()
+_got = (_first.acquire(), _second.acquire())
+_first.release()
+_after = _second.acquire()
+_second.release()
+_app.SOCKET_PATH = _real_socket_path
+check("of two launches at the same moment, only one goes on to start the app; the other waits for it",
+      _got == (True, False) and _after is True, str(_got))
+
 w.tabs.setCurrentWidget(t)
 pump(200)
 w.grab().save(os.path.join(OUT, "04-final.png"))
@@ -2322,7 +2545,7 @@ _svc, _v = renderer.service(), t.view
 if renderer.WORKERS:
     _drawn = []
     _done = _v.render_done
-    _v.render_done = lambda k, image: (_drawn.append((k, image is not None)), _done(k, image))
+    _v.render_done = lambda token, image: (_drawn.append((token[0], image is not None)), _done(token, image))
     _v.go_to_page(0); pump()
     _v._cache.clear(); _v._newest.clear()
     _k = _v._render_key(0)
@@ -2362,6 +2585,45 @@ if renderer.WORKERS:
     _th = t.thumbs
     check("and every thumbnail has been drawn", not _th._queue and all(_th.pdoc.key(i) in _th._cache
                                                                              for i in range(_th.pdoc.page_count)))
+    # A page a helper can't draw is not asked for again: it is drawn here.
+    _st8 = _svc.docs[_v.pdoc.uid]
+    _k8 = _v._render_key(1)
+    _st8.failed.add(_k8[0])
+    check("a page a helper has failed on is drawn in the window's process from then on",
+          _svc.state(_v.pdoc, _k8[0]) == "no" and _v.picture(1)[1])
+    _st8.failed.clear()
+    # A very large picture is capped, and drawn stretched to the page's size.
+    _zoom = _v.zoom
+    _v.set_zoom(8.0)
+    _w8, _h8 = _v.page_size(0)
+    _cap = pageview.MAX_PIXELS
+    pageview.MAX_PIXELS = 4_000_000
+    _pm8 = _v.render(0)
+    pageview.MAX_PIXELS = _cap
+    check("a page too large to draw at its zoom is drawn smaller and stretched to fit",
+          _pm8.width() * _pm8.height() <= 4_100_000
+          and abs(_pm8.width() / _pm8.devicePixelRatio() - _v.page_rects[0].width()) <= 4,
+          f"{_pm8.width()}x{_pm8.height()} ratio {_pm8.devicePixelRatio()} zoom {_v.zoom} for {_v.page_rects[0].width()}")
+    _v._cache.clear(); _v._newest.clear()
+    _v.set_zoom(_zoom); pump()
+    # Many small pages in view at once all stay in the cache.
+    _small = fitz.open()
+    for _n in range(80): _small.new_page(width=200, height=60).insert_text((10, 30), f"slip {_n}")
+    _spath = os.path.join(OUT, "slips-063.pdf"); _small.save(_spath)
+    w.open_files([_spath]); _slt = w.tab; pump()
+    _slt.view.set_zoom(0.25); pump()
+    _seen = _slt.view._visible_pages()
+    check("with more pages in view than the cache used to hold, every one of them is kept and none is drawn over and over",
+          len(_seen) > 24 and all(_slt.view._render_key(i) in _slt.view._cache for i in _seen) and not _svc.busy(), str(len(_seen)))
+    # Closing a tab while its thumbnails are being drawn doesn't stall the others.
+    _slt.thumbs._cache.clear(); _slt.thumbs.rebuild()
+    app.processEvents()
+    _slt.pdoc.modified = False
+    w.close_tab(_slt)
+    w.tabs.setCurrentWidget(t)
+    _v._cache.clear(); _v._newest.clear(); _v.canvas.repaint(); pump()
+    check("closing a tab while its thumbnails are being drawn leaves the next tab's pages drawing as usual",
+          _v._render_key(_v._visible_pages()[0]) in _v._cache and _slt.pdoc.uid not in _svc.docs and not _svc.busy())
     # Without the helpers (they couldn't start, or died), everything is drawn as before.
     _svc.shutdown(); pump()
     _v._cache.clear(); _v._newest.clear()

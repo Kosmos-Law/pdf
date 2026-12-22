@@ -327,10 +327,12 @@ class DocTab(QWidget):
     # --- page selection helpers ---------------------------------------------------
     def target_pages(self):
         """Pages selected in the thumbnail pane, or the current page."""
-        return self.thumbs.selected_pages() or ([self.view.current_page] if self.pdoc.page_count else [])
+        # With the panel hidden its selection can't be seen, so it isn't what a command means.
+        chosen = [] if self.thumbs.isHidden() else self.thumbs.selected_pages()
+        return chosen or ([self.view.current_page] if self.pdoc.page_count else [])
 
     def insert_point(self):
-        sel = self.thumbs.selected_pages()
+        sel = [] if self.thumbs.isHidden() else self.thumbs.selected_pages()
         return (sel[-1] + 1) if sel else min(self.view.current_page + 1, self.pdoc.page_count)
 
     # --- page operations ------------------------------------------------------------
@@ -391,15 +393,20 @@ class DocTab(QWidget):
     def insert_files(self, files, at):
         size = dialogs.settings().value("images/page_size", "Letter")
         size = "Image" if size.startswith("Image") else size
+        done = 0
         for f in files:
             try:
                 src = load_any(f, size)
+                win = self.main_window()
+                if src.needs_pass and (win is None or win.unlock(src, f) is None):
+                    continue
+                new = self.pdoc.insert_doc(src, at)
             except Exception as exc:
                 QMessageBox.warning(self, "Insert", f"Could not read {os.path.basename(f)}:\n{exc}")
                 continue
-            new = self.pdoc.insert_doc(src, at)
             at += len(new)
-        self.status(f"Inserted {len(files)} file(s).")
+            done += 1
+        self.status(f"Inserted {done} file(s).")
 
     def insert_from_file(self):
         files, _ = QFileDialog.getOpenFileNames(self, "Insert pages from", dialogs.settings().value("last_dir", ""),
@@ -1446,9 +1453,15 @@ class MainWindow(QMainWindow):
                     pdoc.set_modified(True)
                 else:
                     doc = load_any(path)
-                    if doc.needs_pass and not self.unlock(doc, path):
-                        continue
+                    password = None
+                    if doc.needs_pass:
+                        password = self.unlock(doc, path)
+                        if password is None:
+                            continue
                     pdoc = PdfDocument(doc, path=path)
+                    if password is not None:      # a save protects the file again with it
+                        pdoc.password, pdoc.permissions = password, doc.permissions
+                        pdoc.owner = bool(doc.authenticate(password) & 4)
             except Exception as exc:
                 QMessageBox.warning(self, "Open", f"Could not open {os.path.basename(path)}:\n{exc}")
                 continue
@@ -1501,13 +1514,15 @@ class MainWindow(QMainWindow):
         m.addAction("Clear Recent Documents", self.clear_recent)
 
     def unlock(self, doc, path):
+        """Ask for the file's password until one opens it. Returns that password, or None
+        if the user gave up."""
         while True:
             pw, ok = QInputDialog.getText(self, "Password", f"{os.path.basename(path)} is password protected:",
                                           QLineEdit.Password)
             if not ok:
-                return False
+                return None
             if doc.authenticate(pw):
-                return True
+                return pw
 
     def save(self, tab=None):
         tab = tab or self.tab
@@ -1529,9 +1544,27 @@ class MainWindow(QMainWindow):
             return False
         if not path.lower().endswith(".pdf"):
             path += ".pdf"
+            # The dialog asked about replacing the name as typed, not this one.
+            if os.path.exists(path) and QMessageBox.question(
+                    self, "Save As", f"{os.path.basename(path)} already exists. Replace it?") != QMessageBox.Yes:
+                return False
+        # Not over a file open in another tab: two tabs would then each save over the other's
+        # work, and a redacted copy saved over its original could have the original saved back.
+        real = os.path.realpath(path)
+        for w in WINDOWS:
+            for other in w.doc_tabs():
+                if other is not tab and other.pdoc.path and os.path.realpath(other.pdoc.path) == real:
+                    QMessageBox.warning(self, "Save As", f"{os.path.basename(path)} is open in another tab. "
+                                        "Choose a different name, or close that tab first.")
+                    return False
         return self._write(tab, path)
 
     def _write(self, tab, path):
+        tab.pdoc.settle()               # a note still being typed goes onto its page first
+        if tab.pdoc.changed_on_disk(path) and QMessageBox.question(
+                self, "Save", f"{os.path.basename(path)} has been changed by another program (or by a sync from "
+                "another computer) since it was opened here. Save anyway, replacing that version?") != QMessageBox.Yes:
+            return False
         n = tab.pdoc.redaction_count()
         if n:
             box = QMessageBox(QMessageBox.Warning, "Unapplied redactions",
@@ -1562,6 +1595,7 @@ class MainWindow(QMainWindow):
         t = self.tab
         if not t:
             return
+        t.pdoc.settle()
         doc, title = t.pdoc.doc, t.pdoc.title
         n = t.pdoc.redaction_count()
         if n:
@@ -1587,6 +1621,7 @@ class MainWindow(QMainWindow):
                                 "connected and turned on, then try again.")
 
     def maybe_save(self, tab):
+        tab.pdoc.settle()               # a note still being typed counts as a change
         if not tab.pdoc.modified:
             return True
         r = QMessageBox.question(self, "Unsaved changes", f"Save changes to {tab.pdoc.title}?",
@@ -1602,6 +1637,7 @@ class MainWindow(QMainWindow):
         if tab.pdoc.path:
             dialogs.remember_view(tab.pdoc.path, tab.view.zoom, tab.view.fit, tab.view.current_page)
         self.detach_tab(tab)
+        tab.thumbs.stop()
         renderer.service().release(tab.pdoc)
         tab.pdoc.doc.close()
         tab.deleteLater()
@@ -1781,18 +1817,24 @@ class MainWindow(QMainWindow):
     def ocr(self):
         if not self._need_ocrmypdf():
             return
+        # OCR redraws each page as a picture, marks and all: the marks would stop being
+        # marks, with what is under them still there.
+        if self.tab.pdoc.redaction_count() and not self._ask_redacted_copy("OCR"):
+            return
+        t = self.tab                    # as it is now: another file may open while the dialog is up
         dlg = dialogs.OcrDialog(self)
         if dlg.exec():
-            self.jobs.add(ExternalJob(self, self.tab, dlg.args(), "OCR"))
+            self.jobs.add(ExternalJob(self, t, dlg.args(), "OCR"))
 
     def pdfa(self):
         if not self._need_ocrmypdf():
             return
         if self.tab.pdoc.redaction_count() and not self._ask_redacted_copy("convert"):
             return
+        t = self.tab                    # as it is now: another file may open while the dialog is up
         dlg = dialogs.PdfaDialog(self)
         if dlg.exec():
-            self.jobs.add(ExternalJob(self, self.tab, dlg.args(), "PDF/A conversion"))
+            self.jobs.add(ExternalJob(self, t, dlg.args(), "PDF/A conversion"))
 
     def _ask_redacted_copy(self, doing):
         """Before converting or flattening a document with unapplied marks: offer to do it

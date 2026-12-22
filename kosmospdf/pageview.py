@@ -12,7 +12,7 @@ from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetricsF, QGuiApplicatio
 from PySide6.QtWidgets import QApplication, QFrame, QMenu, QScrollArea, QTextEdit, QToolButton, QWidget
 
 from . import labels, renderer
-from .core import MIME_PAGES, claim_store, mark_redaction, mime_pdf_bytes, parse_da_fontsize
+from .core import MIME_PAGES, annot_of, claim_store, mark_redaction, mime_pdf_bytes, parse_da_fontsize
 from .theme import NOTE_MENU_ICON, Colors, draw_page_shadow, lucide
 
 MARGIN = 12      # space around and between pages, in screen pixels
@@ -23,6 +23,8 @@ REDACT_WASH = QColor(168, 74, 92, 52)      # over marked areas: mauve, as the re
 REDACT_EDGE = QColor(168, 74, 92, 170)     # the box being drawn around an area
 CACHE_PAGES = 24
 AHEAD = 2             # pages beyond the ones in view that are drawn in readiness
+MAX_PIXELS = 64_000_000       # the most a page is drawn at; past that (a plan sheet at 800%) it is drawn at this and stretched
+CACHE_PIXELS = 320_000_000    # and the most the cached pages may add up to, as long as those in view are kept
 # The zoom steps for the scroll wheel and Zoom In/Out, as in browsers: round numbers, about 10% apart
 # near 100% and wider further out. From a zoom between steps (after Fit Width, say) the next one is used.
 ZOOM_LEVELS = (0.1, 0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
@@ -78,8 +80,18 @@ def page_chars(page):
 
 
 def nearest_char(chars, pt, max_dist=None):
+    # Level with a line of text (within the middle of its height), the nearest character
+    # is one on that line, however far along: past the end of a short line is still that
+    # line, not the start of the next, whose taller box reaches up beside it.
+    spans = {}
+    for r, _, line in chars:
+        a = spans.get(line)
+        spans[line] = (min(a[0], r.y0), max(a[1], r.y1)) if a else (r.y0, r.y1)
+    level = {line for line, (y0, y1) in spans.items() if abs(pt.y - (y0 + y1) / 2) <= 0.3 * (y1 - y0)}
     best, best_d = None, None
-    for idx, (r, _, _) in enumerate(chars):
+    for idx, (r, _, line) in enumerate(chars):
+        if level and line not in level:
+            continue
         dx = max(r.x0 - pt.x, 0, pt.x - r.x1)
         dy = max(r.y0 - pt.y, 0, pt.y - r.y1)
         d = dy * 4 + dx   # prefer characters on the same line
@@ -96,6 +108,8 @@ def word_bounds(chars, idx):
     """(first, last) character indices of the word containing chars[idx]."""
     line = chars[idx][2]
     lo = hi = idx
+    if chars[idx][1].isspace():       # between two words is neither of them
+        return lo, hi
     while lo > 0 and chars[lo - 1][2] == line and not chars[lo - 1][1].isspace():
         lo -= 1
     while hi + 1 < len(chars) and chars[hi + 1][2] == line and not chars[hi + 1][1].isspace():
@@ -518,6 +532,7 @@ class PageView(QScrollArea):
 
         pdoc.structure_changed.connect(self._structure_changed)
         pdoc.pages_changed.connect(self._pages_changed)
+        pdoc._settlers.append(self.finish_editing)
         self.verticalScrollBar().valueChanged.connect(self._scrolled)
         self.relayout()
 
@@ -567,6 +582,8 @@ class PageView(QScrollArea):
         return max(0.05, z)
 
     def relayout(self, keep_page=None):
+        if self.pdoc.doc.is_closed:       # the tab has been closed and is waiting to be deleted
+            return
         self.hover_marks(None)            # its mark moves; it comes back with the mouse
         self._ghost = None                # so does the ghost label, on the next mouse move
         keep = self._current if keep_page is None else keep_page
@@ -732,10 +749,24 @@ class PageView(QScrollArea):
     def _render_key(self, i):
         return (self.pdoc.key(i), round(self.zoom, 4), self.devicePixelRatioF())
 
+    def _scale(self, i):
+        """The scale page i is drawn at: the zoom, in device pixels, unless that would make
+        a picture larger than MAX_PIXELS (MuPDF refuses very large ones, and they take
+        memory by the gigabyte)."""
+        w, h = self.page_size(i)
+        scale = self.zoom * self.devicePixelRatioF()
+        area = w * h * scale * scale
+        return scale * (MAX_PIXELS / area) ** 0.5 if area > MAX_PIXELS else scale
+
     def _keep(self, k, pm):
         self._cache[k] = pm
         self._newest[k[0]] = k
-        while len(self._cache) > CACHE_PAGES:
+        # Room for the pages in view twice over: with many small pages in view, a fixed
+        # number would have each page drawn push out another that is still showing.
+        seen = len(self._visible_pages())
+        room, least = max(CACHE_PAGES, 2 * seen + 2 * AHEAD), seen + AHEAD + 1
+        while len(self._cache) > room or (len(self._cache) > least and sum(
+                c.width() * c.height() for c in self._cache.values()) > CACHE_PIXELS):
             old, _ = self._cache.popitem(last=False)
             if self._newest.get(old[0]) == old:
                 del self._newest[old[0]]
@@ -745,11 +776,16 @@ class PageView(QScrollArea):
         k = self._render_key(i)
         pm = self._cache.get(k)
         if pm is None:
-            claim_store(self.pdoc.doc)
-            pix = self.pdoc.doc[i].get_pixmap(matrix=fitz.Matrix(self.zoom * k[2], self.zoom * k[2]), alpha=False)
-            img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
-            pm = QPixmap.fromImage(img)
-            pm.setDevicePixelRatio(k[2])
+            scale = self._scale(i)
+            try:
+                claim_store(self.pdoc.doc)
+                pix = self.pdoc.doc[i].get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
+                img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
+                pm = QPixmap.fromImage(img)
+                pm.setDevicePixelRatio(scale / self.zoom)
+            except Exception:           # a page MuPDF can't draw is shown blank, not left to stop the painting
+                pm = QPixmap(8, 8)
+                pm.fill(Qt.white)
             self._keep(k, pm)
         else:
             self._cache.move_to_end(k)
@@ -784,18 +820,19 @@ class PageView(QScrollArea):
             after = list(range(visible[-1] + 1, min(visible[-1] + 1 + AHEAD, len(self.page_rects))))
             before = list(range(visible[0] - 1, max(visible[0] - 1 - AHEAD, -1), -1))
             further = after + before[:1] if self._heading >= 0 else before + after[:1]
-            scale = self.zoom * self.devicePixelRatioF()
             for i in visible + further:
                 k = self._render_key(i)
                 if k not in self._cache and service.state(self.pdoc, k[0]) == "ready":
-                    requests.append((k[0], scale, k))
+                    scale = self._scale(i)
+                    requests.append((k[0], scale, (k, scale / self.zoom)))
         service.want(self, self.pdoc, requests)
 
-    def render_done(self, k, image):
+    def render_done(self, token, image):
         """A helper has drawn a page (image is None if it couldn't: paint looks again)."""
+        k, ratio = token
         if image is not None:
             pm = QPixmap.fromImage(image)
-            pm.setDevicePixelRatio(k[2])
+            pm.setDevicePixelRatio(ratio)
             self._keep(k, pm)
         for i in self._visible_pages():
             if image is None or self.pdoc.key(i) == k[0]:
@@ -809,7 +846,7 @@ class PageView(QScrollArea):
                 continue
             draw_page_shadow(p, r, self.colors)
             pm, sharp = self.picture(i)
-            if sharp:
+            if sharp and abs(pm.width() / pm.devicePixelRatio() - r.width()) <= 2:
                 p.drawPixmap(r.topLeft(), pm)
             elif pm is not None:
                 p.setRenderHint(QPainter.SmoothPixmapTransform)
@@ -849,7 +886,7 @@ class PageView(QScrollArea):
                 for r in rects:
                     p.drawRect(self.to_canvas(i, r))
         if self.sel_annot and self.sel_annot[0] == i:
-            annot = page.load_annot(self.sel_annot[1])
+            annot = annot_of(page, self.sel_annot[1])
             if annot:
                 rect = self.to_canvas(i, annot.rect)
                 if self._move_offset is not None:
@@ -929,7 +966,7 @@ class PageView(QScrollArea):
     def remove_mark(self, i, xref):
         self.pdoc.checkpoint()
         page = self.pdoc.doc[i]
-        a = page.load_annot(xref)
+        a = annot_of(page, xref)
         if a:
             page.delete_annot(a)
         self._hover_mark = None
@@ -1206,7 +1243,7 @@ class PageView(QScrollArea):
             menu.addAction("Mark for redaction", self.redact_selection)
         if self.sel_annot:
             page = self.pdoc.doc[self.sel_annot[0]]      # the annotation lives only as long as the page
-            annot = page.load_annot(self.sel_annot[1])
+            annot = annot_of(page, self.sel_annot[1])
             if annot and labels.is_label(annot):
                 si, xref = self.sel_annot
                 menu.addAction("Edit label…", lambda: self.edit_label(si, xref))
@@ -1268,7 +1305,7 @@ class PageView(QScrollArea):
         self.pdoc.checkpoint()
         page = self.pdoc.doc[i]
         for x in replace:
-            old = page.load_annot(x)
+            old = annot_of(page, x)
             if old:
                 page.delete_annot(old)
         a = page.add_highlight_annot(quads=[fitz.Rect(r).quad for r in rects])
@@ -1306,7 +1343,7 @@ class PageView(QScrollArea):
         self.pdoc.checkpoint()
         page = self.pdoc.doc[i]
         for x in xrefs:
-            a = page.load_annot(x)
+            a = annot_of(page, x)
             if a:
                 page.delete_annot(a)
         self.pdoc.edited([i])
@@ -1360,7 +1397,7 @@ class PageView(QScrollArea):
         self.sel_annot = None
         self.pdoc.checkpoint()
         page = self.pdoc.doc[i]
-        annot = page.load_annot(xref)
+        annot = annot_of(page, xref)
         if annot:
             page.delete_annot(annot)
         self.pdoc.edited([i])
@@ -1369,7 +1406,7 @@ class PageView(QScrollArea):
         _, xref = self.sel_annot
         self.pdoc.checkpoint()
         page = self.pdoc.doc[i]
-        annot = page.load_annot(xref)
+        annot = annot_of(page, xref)
         if not annot:
             return
         vis = annot.rect * page.rotation_matrix
@@ -1496,20 +1533,33 @@ class PageView(QScrollArea):
             ed.set_font_px(fs * self.zoom)
             ed.setFocus()
 
+    def finish_editing(self):
+        """Put a note that is still being typed onto its page (see PdfDocument.settle)."""
+        if self.editor is not None:
+            self.editor.commit()
+
+    def _forget_annot(self, i, xref):
+        """The annotation is about to go: it is no longer the selected one."""
+        if self.sel_annot == (i, xref):
+            self.sel_annot = None
+
     def remove_note(self, ed):
         """Delete the note being edited."""
         if self.editor is ed:
             self.editor = None
+        self._forget_annot(ed.page_index, ed.replace_xref)
         ed.close_controls()
         i = ed.page_index
         if ed.replace_xref is not None and i < self.pdoc.page_count:
             page = self.pdoc.doc[i]
-            old = page.load_annot(ed.replace_xref)
+            old = annot_of(page, ed.replace_xref)
             if old:
                 old.set_flags(ed.restore_flags)      # visible again in the undo snapshot
                 self.pdoc.checkpoint()
                 page = self.pdoc.doc[i]
-                page.delete_annot(page.load_annot(ed.replace_xref))
+                old = annot_of(page, ed.replace_xref)
+                if old:
+                    page.delete_annot(old)
                 self.pdoc.edited([i])
         self.canvas.setFocus()
         self.status.emit("Note deleted." + (" Undo (Ctrl+Z) brings it back." if ed.replace_xref is not None else ""))
@@ -1522,7 +1572,7 @@ class PageView(QScrollArea):
             return
         page = self.pdoc.doc[i]
         if ed.replace_xref is not None:
-            old = page.load_annot(ed.replace_xref)
+            old = annot_of(page, ed.replace_xref)
             if old:
                 old.set_flags(ed.restore_flags)    # unhide before the undo snapshot
             if (text, fs, (ed.vis_pt.x, ed.vis_pt.y)) == ed.original:   # opened but not changed: nothing to record
@@ -1534,8 +1584,10 @@ class PageView(QScrollArea):
         elif not text.strip():
             return
         self.pdoc.checkpoint()
+        page = self.pdoc.doc[i]
         if ed.replace_xref is not None:
-            old = page.load_annot(ed.replace_xref)
+            self._forget_annot(i, ed.replace_xref)
+            old = annot_of(page, ed.replace_xref)
             if old:
                 page.delete_annot(old)
         if text.strip():

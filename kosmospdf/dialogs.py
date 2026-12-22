@@ -276,10 +276,14 @@ NAMINGS = {      # how numbered copies are named: (menu text, name for a file an
 
 
 def page_count(path):
-    """Pages in a PDF (1 for an image), or None if the file can't be read."""
+    """Pages in a PDF or an image file (as many as it will make), or None if the file can't be read."""
     try:
         if is_image(path):
-            return 1
+            try:
+                with fitz.open(path) as doc:      # a TIFF can hold several pages, and each becomes one
+                    return max(1, doc.page_count)
+            except Exception:
+                return 1
         with fitz.open(path) as doc:
             return None if doc.needs_pass else doc.page_count
     except Exception:

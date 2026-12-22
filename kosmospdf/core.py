@@ -7,6 +7,9 @@ space; what the user sees is the rotated page. Convert with
 """
 import itertools
 import os
+import re
+import secrets
+import shutil
 import time
 
 import pymupdf as fitz
@@ -63,6 +66,167 @@ def claim_store(doc):
     if _store_doc != id(doc):
         fitz.TOOLS.store_shrink(100)
         _store_doc = id(doc)
+
+
+def annot_of(page, xref):
+    """The annotation of page with this object number, or None if it has none such now
+    (it was deleted, or the document has been replaced since the number was noted)."""
+    try:
+        return page.load_annot(xref)
+    except Exception:
+        return None
+
+
+def disk_stamp(path):
+    """What tells a file from a later version of it: its size and when it was written."""
+    try:
+        st = os.stat(path)
+        return st.st_size, st.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _covers(area, rect):
+    """Whether a marked area really lies over rect, not merely against its edge. A mark made
+    from a line of text is as tall as the font's box, which reaches a little into the lines
+    above and below; that much overlap is not the user marking those lines."""
+    both = fitz.Rect(area) & fitz.Rect(rect)
+    if both.is_empty:
+        return False
+    return (both.height > 0.25 * min(area.height, rect.height) and both.width > 0.25 * min(area.width, rect.width, 2))
+
+
+def _chars(page):
+    """Every character on the page, in the order of its content: (character, box, the way its line runs)."""
+    raw = page.get_text("rawdict", flags=fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_PRESERVE_LIGATURES)
+    return [(ch["c"], fitz.Rect(ch["bbox"]), line.get("dir", (1, 0)), n)
+            for n, line in enumerate(ln for block in raw.get("blocks", []) for ln in block.get("lines", []))
+            for span in line.get("spans", []) for ch in span.get("chars", [])]
+
+
+def _marked_text(page, areas):
+    """The text under the marked areas: every character whose middle is inside one. Returns
+    small rects through the middles of those characters, one for each run of them along a
+    line, and the text that should be left. A redaction with these rects removes those
+    characters and no others. MuPDF removes any character whose box a redaction touches at
+    all, and the boxes of neighbouring lines overlap, so redacting with the areas
+    themselves would take text from the lines above and below."""
+    spots, kept = [], []
+    run = line = None                   # the run of marked characters being gathered, and its line
+    for c, box, (dx, dy), n in _chars(page):
+        mid = fitz.Point((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
+        half = max(0.3, 0.2 * min(box.width, box.height))
+        spot = fitz.Rect(mid.x - half, mid.y - half, mid.x + half, mid.y + half)
+        if not any(a.contains(mid) for a in areas):
+            run = None
+            kept.append(c)
+        elif run is not None and line == n and (abs(dy) < 0.01 or abs(dx) < 0.01):
+            run = spots[-1] = run | spot        # one strip through the middle of the run
+        else:
+            run, line = spot, n
+            spots.append(run)
+    return spots, "".join(kept)
+
+
+def _text_now(page):
+    return "".join(c for c, _, _, _ in _chars(page))
+
+
+def _marked_drawings(page, areas):
+    """The boxes of the line art that is at least half under the marked areas without being
+    wholly under them: a signature whose flourish runs past the box drawn round it. MuPDF
+    removes a drawing only when a redaction covers all of it, so these are redacted over
+    their whole extent. A rule, table grid or background that an area merely crosses is
+    mostly outside it, and is left alone."""
+    found = []
+    for d in page.get_drawings():
+        box = fitz.Rect(d["rect"])
+        grow = (d.get("width") or 0) / 2 + 1
+        box = fitz.Rect(box.x0 - grow, box.y0 - grow, box.x1 + grow, box.y1 + grow)
+        if any(a.contains(box) for a in areas):
+            continue
+        under = sum(abs(box & a) for a in areas)
+        if under >= 0.5 * abs(box):
+            found.append(box)
+    return found
+
+
+def _redact(page, rects, fill, **what):
+    for r in rects:
+        page.add_redact_annot(r, fill=fill, cross_out=False)
+    if rects:
+        page.apply_redactions(**what)
+
+
+def redact_page(page, areas, style="black"):
+    """Remove for good what lies under the marked areas of a page, and leave a box in the
+    given style over each. Text, the pixels of images, and line art go; so do annotations
+    and form fields (a filled-in field, a signature drawn in ink, a stamp, a comment),
+    which MuPDF's redaction leaves in place and which would show on top of the boxes."""
+    NONE = dict(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE, text=fitz.PDF_REDACT_TEXT_NONE)
+    doc = page.parent
+    rotation = page.rotation
+    page.set_rotation(0)        # on a page both turned and cropped, the boxes would be drawn in the wrong place
+    try:
+        for xref in [a.xref for a in page.annots()]:
+            a = annot_of(page, xref)
+            if a is not None and (a.type[0] == fitz.PDF_ANNOT_REDACT or any(_covers(r, a.rect) for r in areas)):
+                page.delete_annot(a)
+        for xref in [w.xref for w in page.widgets()]:
+            w = next((w for w in page.widgets() if w.xref == xref), None)
+            if w is not None and any(_covers(r, w.rect) for r in areas):
+                for key in ("V", "DV", "AP", "RV"):       # the value, wherever else the field is referred to
+                    doc.xref_set_key(xref, key, "null")
+                page.delete_widget(w)
+        # Text: only the characters under the areas.
+        spots, kept = _marked_text(page, areas)
+        _redact(page, spots, False, **{**NONE, "text": fitz.PDF_REDACT_TEXT_REMOVE})
+        if _text_now(page).split() != kept.split():
+            # Not exactly the marked characters went (MuPDF and the text as read here
+            # disagree about this page): take everything the areas touch, as before.
+            _redact(page, areas, False, **{**NONE, "text": fitz.PDF_REDACT_TEXT_REMOVE})
+        # Line art mostly under an area goes whole.
+        _redact(page, _marked_drawings(page, areas), False,
+                **{**NONE, "graphics": fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED})
+        if _marked_drawings(page, areas):
+            _redact(page, areas, False, **{**NONE, "graphics": fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED})
+        # Images (their pixels blanked) and the line art wholly under an area, and the boxes.
+        _redact(page, areas, (0, 0, 0), images=fitz.PDF_REDACT_IMAGE_PIXELS,
+                graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED, text=fitz.PDF_REDACT_TEXT_NONE)
+        fill, border = REDACT_STYLES.get(style, REDACT_STYLES["black"])
+        if style != "black":                  # the redaction itself leaves black boxes
+            for r in areas:
+                page.draw_rect(r, color=border, fill=fill, width=0.75 if border else 0)
+        # Text that stands in for the page's content, written into the content itself.
+        hidden = re.compile(rb"/(?:ActualText|Alt)\s*(?:\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\)|<(?!<)[^>]*>)", re.S)
+        for xref in page.get_contents():
+            stream = doc.xref_stream(xref)
+            cleaned = hidden.sub(b"", stream) if stream else stream
+            if cleaned != stream:
+                doc.update_stream(xref, cleaned)
+    finally:
+        page.set_rotation(rotation)
+
+
+def forget_alternatives(doc):
+    """Drop what a tagged PDF keeps beside the pages that could repeat redacted content: the
+    structure tree and the replacement and alternative text hung on it, and each page's
+    stored thumbnail picture."""
+    catalog = doc.pdf_catalog()
+    for key in ("StructTreeRoot", "MarkInfo"):
+        if doc.xref_get_key(catalog, key)[0] != "null":
+            doc.xref_set_key(catalog, key, "null")
+    for page in doc:
+        if doc.xref_get_key(page.xref, "Thumb")[0] != "null":
+            doc.xref_set_key(page.xref, "Thumb", "null")
+    for xref in range(1, doc.xref_length()):
+        try:
+            keys = doc.xref_get_keys(xref)
+        except Exception:
+            continue
+        for key in ("ActualText", "Alt"):
+            if key in keys:
+                doc.xref_set_key(xref, key, "null")
 
 
 def page_needs_ocr(page):
@@ -178,7 +342,14 @@ class PdfDocument(QObject):
         self.path = path
         self.title = title or (os.path.basename(path) if path else "Untitled")
         self.folder = os.path.dirname(path) if path else None   # where Save As starts
-        self.was_encrypted = bool(self.doc.is_encrypted)
+        # The password typed to open the file, and what it allowed: a save protects the
+        # file again with the same (see save). None for a file that needed no password.
+        self.password = None
+        self.permissions = None
+        self.owner = False            # whether that password is the owner's (it lifts the file's restrictions)
+        self.on_disk = disk_stamp(path) if path else None   # the file as last read or written here
+        self._settlers = []           # see settle
+        self._settling = False
         self.modified = False
         self.generation = 0           # bumped whenever cached renders may be stale wholesale
         self._versions = {}           # page xref -> edit counter, for render cache keys
@@ -222,8 +393,25 @@ class PdfDocument(QObject):
                 return True
         return False
 
+    def settle(self):
+        """Finish anything half done before the document is read or changed as a whole: a
+        note still being typed is put on its page (the page view adds itself to _settlers).
+        Without this a save would leave the note out, or write it hidden."""
+        if self._settling:
+            return
+        self._settling = True
+        try:
+            for finish in list(self._settlers):
+                try:
+                    finish()
+                except RuntimeError:        # its view has been deleted
+                    self._settlers.remove(finish)
+        finally:
+            self._settling = False
+
     # --- undo ---------------------------------------------------------------
     def checkpoint(self):
+        self.settle()
         self._undo.append(self.doc.tobytes())
         del self._undo[:-UNDO_LIMIT]
         self._redo.clear()
@@ -235,11 +423,13 @@ class PdfDocument(QObject):
         return bool(self._redo)
 
     def undo(self):
+        self.settle()
         if self._undo:
             self._redo.append(self.doc.tobytes())
             self.replace(self._undo.pop(), checkpoint=False)
 
     def redo(self):
+        self.settle()
         if self._redo:
             self._undo.append(self.doc.tobytes())
             self.replace(self._redo.pop(), checkpoint=False)
@@ -248,8 +438,9 @@ class PdfDocument(QObject):
         """Swap in new document bytes (undo, OCR output, PDF/A output)."""
         if checkpoint:
             self.checkpoint()
+        new = fitz.open("pdf", data)          # before the old one is let go: bytes that aren't a PDF leave it as it was
         self.doc.close()
-        self.doc = fitz.open("pdf", data)
+        self.doc = new
         self.generation += 1
         self._versions.clear()
         self._needs_ocr.clear()
@@ -288,12 +479,20 @@ class PdfDocument(QObject):
         if order == list(range(self.page_count)):
             return pages
         self.checkpoint()
-        self.doc.select(order)
+        # One page at a time (not doc.select, which rebuilds the document's catalog and drops
+        # its attachments, form, page labels and metadata).
+        now = list(range(self.page_count))
+        for at, i in enumerate(order):
+            if now[at] != i:
+                was = now.index(i)
+                self.doc.move_page(was, at)
+                now.insert(at, now.pop(was))
         self.set_modified(True)
         self.structure_changed.emit()
         return list(range(len(before), len(before) + len(pages)))
 
     def extract_bytes(self, pages):
+        self.settle()
         out = fitz.open()
         for i in pages:
             out.insert_pdf(self.doc, from_page=i, to_page=i)
@@ -332,19 +531,20 @@ class PdfDocument(QObject):
         redacting never changes the original; and the copy has no undo history, so the
         removed content can't be brought back into it. Each redacted area is left as a box
         in the given style (see REDACT_STYLES)."""
+        self.settle()
         doc = fitz.open("pdf", self.doc.tobytes())
         claim_store(doc)
+        redacted = False
         for page in doc:
             areas = [fitz.Rect(a.rect) for a in page.annots(types=[fitz.PDF_ANNOT_REDACT])]
-            if not areas:
-                continue
-            page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS)
-            fill, border = REDACT_STYLES.get(style, REDACT_STYLES["black"])
-            if style != "black":                  # the redaction itself leaves black boxes
-                for r in areas:
-                    page.draw_rect(r, color=border, fill=fill, width=0.75 if border else 0)
+            if areas:
+                redact_page(page, areas, style)
+                redacted = True
+        if redacted:
+            forget_alternatives(doc)
         copy = PdfDocument(doc, title=f"{os.path.splitext(self.title)[0]} - Redacted.pdf")
         copy.folder = self.folder
+        copy.password, copy.permissions, copy.owner = self.password, self.permissions, self.owner
         copy.set_modified(True)
         return copy
 
@@ -357,20 +557,59 @@ class PdfDocument(QObject):
         self.structure_changed.emit()
 
     # --- saving -------------------------------------------------------------
+    def _written(self):
+        """A copy of the document to write out. The copy is what gets rewritten with garbage
+        collection, never the open document: that renumbers its objects, and the page view
+        and the caches keep those numbers (the selected annotation, each page's picture)."""
+        self.settle()
+        return fitz.open("pdf", self.doc.tobytes())
+
     def save(self, path):
-        """Full rewrite with garbage collection, so redacted content does not
-        survive in orphaned objects, written atomically next to the target."""
-        tmp = path + ".kosmospdf-tmp"
-        enc = fitz.PDF_ENCRYPT_KEEP if self.was_encrypted else fitz.PDF_ENCRYPT_NONE
-        self.doc.save(tmp, garbage=3, deflate=True, encryption=enc)
-        os.replace(tmp, path)
+        """Full rewrite with garbage collection, so redacted content does not survive in
+        orphaned objects, written atomically next to the target. A file opened with a
+        password is protected again with that password. A link is followed, so the file it
+        points to is the one replaced, and the file keeps its permissions."""
+        target = os.path.realpath(path)
+        tmp = target + ".kosmospdf-tmp"
+        out = self._written()
+        try:
+            if self.password:
+                # The user's password opens the file as before, with the same restrictions.
+                # The owner's password isn't known unless that was the one typed, so the
+                # file gets a new, random one: nothing then lifts the restrictions, which
+                # is nearer the file as it was than letting the user's password lift them.
+                out.save(tmp, garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_AES_256,
+                         user_pw=self.password,
+                         owner_pw=self.password if self.owner else secrets.token_urlsafe(24),
+                         permissions=self.permissions if self.permissions is not None else 4095)
+            else:
+                out.save(tmp, garbage=3, deflate=True)
+            try:
+                shutil.copymode(target, tmp)
+            except OSError:           # a new file
+                pass
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        finally:
+            out.close()
         self.path = path
         self.title = os.path.basename(path)
         self.folder = os.path.dirname(path)
-        self.generation += 1          # garbage collection may renumber page xrefs
-        self._versions.clear()
+        self.on_disk = disk_stamp(path)
         self.modified = None          # force the signal so the tab title refreshes
         self.set_modified(False)
 
+    def changed_on_disk(self, path=None):
+        """Whether the file has been written by something else since it was read or saved here."""
+        path = path or self.path
+        return bool(path and self.path and os.path.realpath(path) == os.path.realpath(self.path)
+                    and self.on_disk is not None and disk_stamp(path) not in (None, self.on_disk))
+
     def to_bytes(self):
-        return self.doc.tobytes(garbage=3, deflate=True)
+        with self._written() as out:
+            return out.tobytes(garbage=3, deflate=True)

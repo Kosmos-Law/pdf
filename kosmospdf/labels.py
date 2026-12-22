@@ -586,13 +586,36 @@ def label_files(files, targets, params, position, margin, in_place=False, progre
             if os.path.exists(tmp):
                 os.remove(tmp)
         raise
-    if in_place:
-        kept = {os.path.realpath(t) for t in targets}
-        for src in files:
-            if os.path.realpath(src) not in kept and os.path.exists(src):
-                os.remove(src)
-    for tmp, dst in zip(temps, targets):
-        os.replace(tmp, dst)
+    # Now the replacing, which can still fail (a file open in another program, on Windows).
+    # In place, each original is first moved aside, and deleted only once every labelled
+    # file is in its place; if anything fails, what was moved is moved back.
+    aside, placed = [], []
+    try:
+        if in_place:
+            for src in dict.fromkeys(os.path.realpath(f) for f in files):
+                if os.path.exists(src):
+                    os.replace(src, src + ".kosmospdf-old")
+                    aside.append(src)
+        for tmp, dst in zip(temps, targets):
+            os.replace(tmp, dst)
+            placed.append(dst)
+    except Exception:
+        for path in placed + [t for t in temps if os.path.exists(t)]:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        for src in aside:
+            try:
+                os.replace(src + ".kosmospdf-old", src)
+            except OSError:
+                pass
+        raise
+    for src in aside:
+        try:
+            os.remove(src + ".kosmospdf-old")
+        except OSError:
+            pass
     return done
 
 

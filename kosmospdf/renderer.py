@@ -39,10 +39,14 @@ def worker_command():
     """The command that starts a helper, and its environment."""
     env = dict(os.environ)
     if getattr(sys, "frozen", False):           # the Windows build: see packaging/windows/kosmospdf_entry.py
-        return [sys.executable, "--render-worker"], env
+        return [sys.executable, "--render-worker"], env, None
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env["PYTHONPATH"] = root + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-    return [sys.executable, "-m", "kosmospdf.renderworker"], env
+    # Never load modules from the folder the app happened to be started in: "python -m" puts
+    # the current folder first on the import path, so the helper runs in the app's own
+    # folder, and with -P where Python has it (3.11) the current folder isn't used at all.
+    safe = ["-P"] if sys.version_info >= (3, 11) else []
+    return [sys.executable, *safe, "-m", "kosmospdf.renderworker"], env, root
 
 
 class Worker:
@@ -53,17 +57,17 @@ class Worker:
         self.service = service
         self.connected = False      # the fields below are only touched in the window's thread
         self.gone = False
-        self.job = None             # (job id, weak reference to who asked, their token)
+        self.job = None             # (job id, weak reference to who asked, their token, pdoc.uid, page key)
         self.outbox = queue.SimpleQueue()
         self.proc = None
         try:
             from multiprocessing.connection import Listener
             key = os.urandom(32)
             self.listener = Listener(authkey=key)
-            cmd, env = worker_command()
+            cmd, env, cwd = worker_command()
             env["KOSMOSPDF_RENDER_ADDRESS"] = str(self.listener.address)
             env["KOSMOSPDF_RENDER_KEY"] = key.hex()
-            self.proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            self.proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
         except Exception:
             self.gone = True
@@ -137,6 +141,7 @@ class Snapshot:
         self.generation = None      # pdoc.generation at the time
         self.skip = None            # the generation found too large to copy
         self.loaded = set()         # workers that have opened it
+        self.failed = set()         # page keys a helper tried to draw and couldn't
         self.pending = set()        # workers yet to say whether they could
         self.timer = QTimer(service, singleShot=True)
         self.timer.timeout.connect(lambda: service._refresh(uid))
@@ -173,6 +178,8 @@ class Renderer(QObject):
                 self.workers = [Worker(self) for _ in range(WORKERS)]
         if not self._alive():
             return "no"
+        if key in st.failed:
+            return "no"
         if key in st.keymap:
             return "ready" if st.loaded else "soon" if st.pending else "no"
         if st.skip == pdoc.generation:
@@ -195,7 +202,13 @@ class Renderer(QObject):
         self._dispatch()
 
     def release(self, pdoc):
-        """The document is closing: the helpers can let go of their copy."""
+        """The document is closing: the helpers can let go of their copy, and nothing more
+        is drawn for it."""
+        for oid in [oid for oid, entry in self.wants.items() if entry[3] == pdoc.uid]:
+            del self.wants[oid]
+        for w in self.workers:
+            if w.job and w.job[3] == pdoc.uid:
+                w.job = (w.job[0], lambda: None, None, None, None)     # its answer goes nowhere
         self._drop(pdoc.uid)
 
     def busy(self):
@@ -232,8 +245,11 @@ class Renderer(QObject):
         st = self.docs.pop(uid, None)
         if st is None:
             return
-        st.timer.stop()
-        st.timer.deleteLater()
+        try:
+            st.timer.stop()
+            st.timer.deleteLater()
+        except RuntimeError:            # the app is closing, and Qt has let go of the timer already
+            pass
         if st.sid is not None:
             for w in self._alive():
                 w.outbox.put(("drop", st.sid))
@@ -251,14 +267,21 @@ class Renderer(QObject):
             if st.sid is not None and st.generation == pdoc.generation and stale < STALE_PAGES:
                 return
             data = pdoc.doc.tobytes()
-        except Exception:           # the document was closed meanwhile
-            self._drop(uid)
+        except Exception:
+            if pdoc.doc.is_closed:
+                self._drop(uid)
+            else:
+                # A damaged file that can be shown but not written out: there is nothing to
+                # send the helpers, so its pages are drawn here.
+                st.sid, st.keymap, st.loaded, st.pending = None, {}, set(), set()
+                st.generation = st.skip = pdoc.generation
+                self.changed.emit()
             return
         for w in self._alive():
             if st.sid is not None:
                 w.outbox.put(("drop", st.sid))
         st.generation = pdoc.generation
-        st.loaded = set()
+        st.loaded, st.failed = set(), set()
         if len(data) > SNAPSHOT_MAX:
             st.sid, st.keymap, st.pending, st.skip = None, {}, set(), pdoc.generation
         else:
@@ -272,7 +295,12 @@ class Renderer(QObject):
 
     # --- the workers ---------------------------------------------------------------
     def _on_event(self, ev):
-        w, msg = ev
+        try:
+            self._handle(*ev)
+        finally:
+            self._dispatch()            # whatever went wrong, the helpers are kept working
+
+    def _handle(self, w, msg):
         op = msg[0]
         if op == "up":
             w.connected = not w.gone
@@ -287,6 +315,10 @@ class Renderer(QObject):
         elif op == "done":
             job, w.job = w.job, None
             if job and job[0] == msg[1]:
+                if msg[2] is None and job[3] in self.docs:
+                    # It can't draw this page (too large a picture, a fault in the page):
+                    # asking again would only fail again, so the page is drawn here.
+                    self.docs[job[3]].failed.add(job[4])
                 self._deliver(job[1], job[2], msg[2])
         elif op == "gone":
             if not w.gone or w.connected:
@@ -298,15 +330,19 @@ class Renderer(QObject):
                 job, w.job = w.job, None
                 if job:
                     self._deliver(job[1], job[2], None)
+                if not self._alive():       # no helpers left: everyone waiting is told to draw for themselves
+                    waiting, self.wants = self.wants, {}
+                    for entry in waiting.values():
+                        for _, _, token in entry[4]:
+                            self._deliver(entry[2], token, None)
                 self.changed.emit()
-        self._dispatch()
 
     def _deliver(self, ref, token, image):
         owner = ref()
         if owner is not None:
             try:
                 owner.render_done(token, image)
-            except RuntimeError:    # its widget has been deleted
+            except Exception:       # its widget has been deleted, or its document closed
                 pass
 
     def _dispatch(self):
@@ -314,10 +350,10 @@ class Renderer(QObject):
             if w.connected and not w.gone and w.job is None:
                 found = self._next(w)
                 if found is None:
-                    break
-                ref, token, sid, index, scale = found
+                    continue        # nothing this one can draw; another may hold the document
+                ref, token, sid, index, scale, uid, key = found
                 job = next(self._ids)
-                w.job = (job, ref, token)
+                w.job = (job, ref, token, uid, key)
                 w.outbox.put(("render", job, sid, index, scale))
 
     def _next(self, w):
@@ -333,12 +369,13 @@ class Renderer(QObject):
                 continue
             keep = []
             for n, (key, scale, token) in enumerate(requests):
-                if st is None or key not in st.keymap or not (st.loaded or st.pending) or not self._alive():
+                if (st is None or key not in st.keymap or key in st.failed or not (st.loaded or st.pending)
+                        or not self._alive()):
                     refused.append((ref, token))
                 elif w not in st.loaded:
                     keep.append((key, scale, token))
                 else:
-                    found = (ref, token, st.sid, st.keymap[key], scale)
+                    found = (ref, token, st.sid, st.keymap[key], scale, uid, key)
                     keep.extend(requests[n + 1:])
                     break
             if keep:

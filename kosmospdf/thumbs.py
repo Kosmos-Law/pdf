@@ -64,6 +64,8 @@ class ThumbPane(QListWidget):
 
         self._cache = {}
         self._queue = set()
+        self._stopped = False
+        self._rows = []               # what page each row showed when the list was last built
         self._timer = QTimer(self, interval=0, timeout=self._render_some)
         self._drop_at = None
         self._drag_pos = QPoint()
@@ -95,8 +97,13 @@ class ThumbPane(QListWidget):
 
     # --- thumbnails ---------------------------------------------------------
     def rebuild(self):
-        selected = self.selected_pages()
+        # The selection follows the pages, not their places in the list: after a delete, the
+        # pages that slid into the deleted ones' rows are not selected in their stead (a
+        # second Delete would remove them), and after an undo nothing stays selected.
+        was = self._rows
+        selected = {was[r] for r in self.selected_pages() if r < len(was)}
         current = max(0, self.currentRow())
+        current_page = was[current] if current < len(was) else None
         self._syncing = True
         self.clear()
         keys = {self.pdoc.key(i) for i in range(self.pdoc.page_count)}
@@ -108,9 +115,12 @@ class ThumbPane(QListWidget):
             self.addItem(it)
             if self.pdoc.key(i) not in self._cache:
                 self._queue.add(i)
+        self._rows = [self.pdoc.key(i)[:3] for i in range(self.pdoc.page_count)]
         if self.count():
+            if current_page in self._rows:
+                current = self._rows.index(current_page)
             self.setCurrentRow(min(current, self.count() - 1), QItemSelectionModel.NoUpdate)
-            self.select_pages([p for p in selected if p < self.count()])
+            self.select_pages([i for i, k in enumerate(self._rows) if k in selected])
         self._syncing = False
         self._timer.start()
         self._centre_soon.start()
@@ -126,6 +136,9 @@ class ThumbPane(QListWidget):
         them where they can (see renderer), a few at a time so that scrolling the panel
         soon changes which come next. A page the helpers can't draw (it was edited, or
         there are none) is drawn here, one each time round so the window stays responsive."""
+        if self._stopped or self.pdoc.doc.is_closed:
+            self._timer.stop()
+            return
         self._queue = {i for i in self._queue if i < self.pdoc.page_count}
         if not self._queue:
             self._timer.stop()
@@ -161,6 +174,11 @@ class ThumbPane(QListWidget):
         img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
         self._show(here, self.pdoc.key(here), img, dpr)
 
+    def stop(self):
+        """The document is closing: draw no more thumbnails."""
+        self._stopped = True
+        self._timer.stop()
+
     def _scale(self, i, dpr):
         r = self.pdoc.doc[i].rect
         return min(THUMB_W / r.width, THUMB_H / r.height) * dpr
@@ -174,6 +192,8 @@ class ThumbPane(QListWidget):
 
     def render_done(self, token, image):
         """A helper has drawn a thumbnail (image is None if it couldn't)."""
+        if self._stopped or self.pdoc.doc.is_closed:
+            return
         key, dpr = token
         if image is not None:
             for i in list(self._queue):
