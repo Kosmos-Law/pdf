@@ -2487,6 +2487,220 @@ _st.thumbs.setVisible(True)
 _st.pdoc.modified = False
 w.close_tab(_st)
 
+# --- 0.6.3: Bates numbering, file lists, printing, thumbnail drops
+import struct  # noqa: E402
+_bd = os.path.join(work, "bates-review"); os.makedirs(_bd, exist_ok=True)
+_bd_tops = set(app.topLevelWidgets())
+
+
+def _bd_pdf(name, pages, text="page"):
+    d = fitz.open()
+    for k in range(pages):
+        d.new_page(width=612, height=792).insert_text((72, 100), f"{text} {k + 1}")
+    d.save(os.path.join(_bd, name)); d.close()
+    return os.path.join(_bd, name)
+
+
+def _bd_tiff(name, frames):
+    """An uncompressed 8 by 8 grey TIFF of several pages, one directory after another."""
+    data = b"II*\0" + struct.pack("<I", 8)
+    for k in range(frames):
+        tags = [(256, 8), (257, 8), (258, 8), (259, 1), (262, 1), (273, len(data) + 2 + 9 * 12 + 4), (277, 1), (278, 8), (279, 64)]
+        after = tags[5][1] + 64 if k < frames - 1 else 0
+        data += struct.pack("<H", 9) + b"".join(struct.pack("<HHII", tag, 4, 1, v) for tag, v in tags) + struct.pack("<I", after)
+        data += bytes([200]) * 64
+    with open(os.path.join(_bd, name), "wb") as f_:
+        f_.write(data)
+    return os.path.join(_bd, name)
+
+
+def _bd_rows(dlg):
+    return [dlg.list.list.item(k).text() for k in range(dlg.list.list.count())]
+
+
+_bd_real = QMessageBox.question, QMessageBox.information, QMessageBox.warning, QMessageBox.exec
+_bd_said = []
+QMessageBox.information = staticmethod(lambda *a, **k: _bd_said.append(a[2]))
+_bd_out = os.path.join(_bd, "numbered")
+_bd_two = _bd_pdf("two.pdf", 2)
+_bd_dlg = dialogs.BatesFilesDialog(None, [_bd_tiff("production.tif", 2), _bd_two])
+_bd_dlg.fields.prefix.setText("TIF"); _bd_dlg.fields.suffix.setText(""); _bd_dlg.fields.start.setValue(1); _bd_dlg.fields.digits.setValue(6)
+_bd_dlg.folder.setText(_bd_out); _bd_dlg.naming.setCurrentIndex(_bd_dlg.naming.findData("number"))
+_bd_shown, _bd_want = [(a, b) for _, a, b in _bd_dlg.ranges()], _bd_dlg.targets()
+_bd_dlg.accept()
+_bd_done, _bd_next = dialogs.number_files(_bd_dlg.list.files(), _bd_out, "number", 1, _bd_dlg.fields)
+check("a TIFF of two pages takes two Bates numbers, in the list as in the run",
+      _bd_shown == [(1, 2), (3, 4)] == [(a, b) for _, a, b in _bd_done] and _bd_want == [d for d, _, _ in _bd_done],
+      f"{_bd_shown} {_bd_done}")
+_bd_before = open(_bd_want[0], "rb").read()
+_bd_dlg.fields.prefix.setText("TIF")
+try:
+    dialogs.number_files([_bd_two], _bd_out, "number", 1, _bd_dlg.fields); _bd_error = ""
+except FileExistsError as exc:
+    _bd_error = str(exc)
+check("a file in the way that nobody agreed to replace stops the numbering and is left as it was",
+      "TIF000001.pdf" in _bd_error and open(_bd_want[0], "rb").read() == _bd_before
+      and sorted(os.listdir(_bd_out)) == ["TIF000001.pdf", "TIF000003.pdf"], _bd_error or "no error")
+QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.Yes)
+_bd_dlg.accept()
+dialogs.number_files(_bd_dlg.list.files(), _bd_out, "number", 1, _bd_dlg.fields)
+check("copies the user agreed to replace are replaced", open(_bd_want[0], "rb").read() != _bd_before)
+
+# What can be typed in the prefix.
+_bd_dlg.fields.prefix.setText("O’Neil–“A”…\u00a0")
+_bd_doc = fitz.open(); _bd_doc.new_page()
+dialogs.stamp_bates(_bd_doc, 1, **_bd_dlg.fields.values())
+check("curly quotes, dashes and the like are stamped as plain ones, as the preview shows",
+      _bd_doc[0].get_text().strip() == _bd_dlg.fields.fmt(1) == "O'Neil-\"A\"... 000001", repr(_bd_doc[0].get_text()))
+_bd_latin = "".join(map(chr, [*range(0x21, 0x7f), *range(0xa1, 0x100)])).replace("\u00ad", "")
+_bd_doc = fitz.open(); _bd_doc.new_page(width=3000)
+dialogs.stamp_bates(_bd_doc, 1, _bd_latin, 1, "", "Bottom left", 10, 24, False)
+_bd_dlg.fields.prefix.setText(_bd_latin)
+check("every character the dialog accepts is stamped as itself", _bd_dlg.fields.problem() is None
+      and _bd_doc[0].get_text().strip() == _bd_latin + "1", repr(_bd_doc[0].get_text()))
+_bd_refused = []
+for _bd_c in "€日Š\t":
+    _bd_dlg.fields.prefix.setText(f"A{_bd_c}")
+    _bd_refused.append(_bd_c in (_bd_dlg.problem() or ""))
+check("a character that can't be stamped is refused by name", all(_bd_refused), str(_bd_refused))
+_bd_one = dialogs.BatesDialog(None, 3, 1)
+_bd_one.fields.prefix.setText("€"); _bd_said.clear(); _bd_one.accept()
+check("in the open document's Bates dialog too", _bd_one.result() == 0 and "euro sign" in "".join(_bd_said), str(_bd_said))
+_bd_refused = []
+for _bd_c in ("A/B-", "../ESC", "A\\", "A:", "A*", "A?", "“A”", "<A", "A>", "A|"):
+    _bd_dlg.fields.prefix.setText(_bd_c)
+    _bd_refused.append("name can't have" in (_bd_dlg.problem() or ""))
+_bd_dlg.naming.setCurrentIndex(_bd_dlg.naming.findData("keep"))
+check("a prefix that can't be in a file's name is refused when the files are named by number, and only then",
+      all(_bd_refused) and _bd_dlg.problem() is None, f"{_bd_refused} {_bd_dlg.problem()}")
+
+# The file list.
+_bd_dlg = dialogs.BatesFilesDialog(None, [_bd_two, _bd_two])
+_bd_dlg.fields.prefix.setText("D"); _bd_dlg.fields.suffix.setText(""); _bd_dlg.fields.start.setValue(1); _bd_dlg.fields.digits.setValue(2)
+check("a file listed twice shows each copy's own numbers", "D01 – D02" in _bd_rows(_bd_dlg)[0] and "D03 – D04" in _bd_rows(_bd_dlg)[1],
+      str(_bd_rows(_bd_dlg)))
+_bd_calls, _bd_ranges = [], _bd_dlg.ranges
+_bd_dlg.ranges = lambda: _bd_calls.append(1) or _bd_ranges()
+_bd_dlg.fields.prefix.setText("E")
+check("a keystroke works the numbers out once, not once for every file", len(_bd_calls) == 1, str(len(_bd_calls)))
+_bd_list = dialogs.FileList("*")
+_bd_list.add(["/a", "/b", "/c", "/d"])
+_bd_moves = []
+for _bd_sel, _bd_step in (((0, 1), -1), ((2, 3), 1), ((0, 2), -1), ((0, 2, 3), 1), ((1, 2), -1)):
+    _bd_list._sort(); _bd_list.list.clearSelection()
+    for _bd_k in _bd_sel:
+        _bd_list.list.item(_bd_k).setSelected(True)
+    _bd_list._move(_bd_step)
+    _bd_moves.append("".join(_bd_list.files()).replace("/", ""))
+check("Move Up and Move Down keep a block of files in order, at the ends of the list too",
+      _bd_moves == ["abcd", "abcd", "acbd", "bacd", "bcad"], str(_bd_moves))
+_bd_list = dialogs.FileList("*")
+_bd_list.add([f"/{n_}.pdf" for n_ in ("Exhibit 10", "exhibit 3", "Exhibit 2", "2024 notes", "Exhibit 1", "Answer")])
+_bd_list._sort()
+check("Sort by Name puts Exhibit 2 before Exhibit 10",
+      _bd_list.files() == [f"/{n_}.pdf" for n_ in ("2024 notes", "Answer", "Exhibit 1", "Exhibit 2", "exhibit 3", "Exhibit 10")],
+      str(_bd_list.files()))
+
+# With every open file numbered, the preview allows for the tabs before this one.
+_bd_win = window.MainWindow(); _bd_win.show()
+_bd_win.open_files([_bd_pdf("first.pdf", 5), _bd_two]); pump()
+_bd_seen, _bd_exec = [], dialogs.BatesDialog.exec
+
+
+def _bd_number_all(dlg):
+    dlg.fields.prefix.setText("ALL"); dlg.fields.suffix.setText(""); dlg.fields.digits.setValue(3); dlg.start.setValue(1)
+    _bd_seen.append(dlg.preview.text()); dlg.all_docs.setChecked(True); _bd_seen.append(dlg.preview.text())
+    return True
+
+
+dialogs.BatesDialog.exec = _bd_number_all
+try:
+    _bd_win.bates()
+finally:
+    dialogs.BatesDialog.exec = _bd_exec
+check("the Bates preview shows the numbers this file gets when all the open files are numbered",
+      "ALL001  …  ALL002" in _bd_seen[0] and "ALL006  …  ALL007" in _bd_seen[1]
+      and "ALL006" in _bd_win.tab.pdoc.doc[0].get_text(), f"{_bd_seen} {_bd_win.tab.pdoc.doc[0].get_text()!r}")
+
+# Settings that can't be read.
+_bd_s = dialogs.settings()
+_bd_saved = {k: _bd_s.value(k) for k in ("bates/prefix", "bates/next", "bates/digits", "bates/size", "bates/margin",
+                                         "ocr/langs", "ocr/mode", "images/page_size")}
+_bd_failed = []
+for _bd_bad in ("", "abc", "nan", "99999999999999", ["a", "b"]):
+    for _bd_k in _bd_saved:
+        _bd_s.setValue(_bd_k, _bd_bad)
+    try:
+        _bd_one = dialogs.BatesDialog(None, 3, 1); _bd_f = _bd_one.fields
+        dialogs.BatesFilesDialog(None); dialogs.OcrDialog(None); dialogs.CombineDialog(None, [_bd_two])
+        if (_bd_f.start.value(), _bd_f.digits.value(), _bd_f.font_size.value(), _bd_f.margin.value()) != (1, 6, 10, 24):
+            _bd_failed.append((_bd_bad, _bd_f.values()))
+    except Exception as exc:
+        _bd_failed.append((_bd_bad, repr(exc)))
+check("dialogs open with their usual values when the saved ones are damaged", not _bd_failed, str(_bd_failed))
+_bd_s.setValue("ocr/mode", "redo"); _bd_ocr = dialogs.OcrDialog(None)
+_bd_off = _bd_ocr.deskew.isEnabled(); _bd_ocr.skip.setChecked(True)
+check("with Redo OCR the mode used last, Straighten starts out greyed, as it is in that mode",
+      not _bd_off and _bd_ocr.deskew.isEnabled())
+for _bd_k, _bd_v in _bd_saved.items():
+    _bd_s.remove(_bd_k) if _bd_v is None else _bd_s.setValue(_bd_k, _bd_v)
+
+# Pages typed in the print dialog's Pages box: Qt leaves them to CUPS, in the options of a printer there isn't
+# one of here, so a stand-in for its engine holds them.
+
+
+class _BdEngine:
+    def __init__(self, options): self.options = options
+    def property(self, key): return self.options
+    def setProperty(self, key, value): self.options = value
+
+
+class _BdPrinter(QPrinter):
+    def printEngine(self): return self.engine
+
+
+_bd_got = []
+for _bd_o in (["number-up", "1", "page-ranges", "1,3-5"], ["page-ranges", "2-5", "page-set", "even", "number-up", "1"],
+              ["number-up", "1", "page-set", "even"], None):
+    _bd_e = _BdEngine(_bd_o); _bd_got.append((printing.take_cups_pages(_bd_e, 10), _bd_e.options))
+check("the print dialog's Pages box is read, and taken out of what CUPS is told",
+      _bd_got == [([0, 2, 3, 4], ["number-up", "1"]), ([1, 3], ["number-up", "1"]),
+                  (None, ["number-up", "1", "page-set", "even"]), (None, None)], str(_bd_got))
+_bd_was = printing._printer, printing.print_pages, QPrintDialog.exec
+_bd_p = _BdPrinter(QPrinter.HighResolution); _bd_p.setOutputFormat(QPrinter.PdfFormat)
+_bd_p.setOutputFileName(os.path.join(_bd, "never.pdf")); _bd_sent = []
+printing._printer, QPrintDialog.exec = _bd_p, lambda self: QPrintDialog.Accepted
+printing.print_pages = lambda p_, doc, pages, progress=None: _bd_sent.append(list(pages)) or True
+_bd_doc = fitz.open(os.path.join(_bd, "first.pdf"))
+try:
+    for _bd_o in (["page-ranges", "4"], ["number-up", "1"]):
+        _bd_p.engine = _BdEngine(_bd_o); printing.print_dialog(None, _bd_doc, "Test")
+finally:
+    printing._printer, printing.print_pages, QPrintDialog.exec = _bd_was
+check("only the pages typed there are drawn and sent, and every page when none are", _bd_sent == [[3], [0, 1, 2, 3, 4]], str(_bd_sent))
+
+# Dropping pages in the blank space after the last one, at each width of the panel.
+_bd_win.resize(1500, 900); _bd_win.open_files([_bd_pdf("seven.pdf", 7)]); pump()
+_bd_th, _bd_drops = _bd_win.tab.thumbs, {}
+for _bd_w in (330, 480, 640):
+    _bd_win.tab.splitter.setSizes([_bd_w, 900]); pump(300)
+    _bd_r = [_bd_th.visualItemRect(_bd_th.item(k)) for k in range(7)]
+    _bd_cols = sum(r_.y() == _bd_r[0].y() for r_ in _bd_r)
+    _bd_drops[_bd_cols] = [(_bd_th.drop_index(QPoint(r_.center().x() + 5, _bd_r[6].center().y() - 5)),
+                            _bd_th.drop_index(QPoint(r_.center().x() - 5, _bd_r[6].bottom() + 60))) for r_ in _bd_r[:_bd_cols]]
+check("with three columns, pages dropped beside or below the last page go after it", _bd_drops.get(3) == [(7, 7)] * 3, str(_bd_drops))
+check("with one or two columns they go where they did", _bd_drops.get(1) == [(6, 7)] and _bd_drops.get(2) == [(7, 6), (7, 7)],
+      str(_bd_drops))
+QMessageBox.question, QMessageBox.information, QMessageBox.warning, QMessageBox.exec = _bd_real
+for _bd_t in _bd_win.doc_tabs():
+    _bd_t.pdoc.modified = False
+_bd_win.close(); pump()
+# These dialogs have no parent to delete them. Left until the script ends, they are deleted along with
+# the application, which can crash as it exits.
+for _bd_t in set(app.topLevelWidgets()) - _bd_tops - {_bd_win}:
+    _bd_t.deleteLater()
+app.sendPostedEvents(None, QEvent.DeferredDelete); pump()
+
 # --- 0.6.3: selecting text ------------------------------------------------------------------------------------------
 _d = fitz.open(); _pg = _d.new_page()
 _pg.insert_text((72, 100), "Short line", fontsize=12); _pg.insert_text((72, 113.8), "This is a considerably longer line", fontsize=12)

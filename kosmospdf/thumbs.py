@@ -316,7 +316,15 @@ class ThumbPane(QListWidget):
             return 0
         idx = self.indexAt(pos)
         if not idx.isValid():
-            best = min(range(n), key=lambda r: (self.visualRect(self.model().index(r, 0)).center() - pos).manhattanLength())
+            rect = lambda r: self.visualRect(self.model().index(r, 0))  # noqa: E731
+            if self.viewport().width() < 3 * self.gridSize().width():
+                best = min(range(n), key=lambda r: (rect(r).center() - pos).manhattanLength())
+            elif pos.y() > rect(n - 1).bottom():
+                return n
+            else:
+                # The nearest row, then the nearest page in it: beside a short last row, a page
+                # in the row above can be nearer than the last page, two or more columns away.
+                best = min(range(n), key=lambda r: (abs(rect(r).center().y() - pos.y()), abs(rect(r).center().x() - pos.x())))
             idx = self.model().index(best, 0)
         r = self.visualRect(idx)
         after = pos.y() > r.center().y() if self._single_column() else pos.x() > r.center().x()

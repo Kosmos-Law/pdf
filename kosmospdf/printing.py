@@ -3,8 +3,8 @@ resolution (up to PRINT_DPI), so annotations, highlights, typewriter notes and e
 labels print just as they look on screen."""
 import pymupdf as fitz
 from PySide6.QtCore import QMarginsF, QRectF, Qt
-from PySide6.QtGui import QImage, QPageLayout, QPainter
-from PySide6.QtPrintSupport import QAbstractPrintDialog, QPrintDialog, QPrinter
+from PySide6.QtGui import QImage, QPageLayout, QPageRanges, QPainter
+from PySide6.QtPrintSupport import QAbstractPrintDialog, QPrintDialog, QPrintEngine, QPrinter
 from PySide6.QtWidgets import QApplication, QDialogButtonBox, QHBoxLayout, QProgressDialog
 
 from .core import claim_store
@@ -35,6 +35,28 @@ def chosen_pages(p, count, current, selected):
         lo, hi = max(1, p.fromPage()), min(count, p.toPage() or count)
         return list(range(lo - 1, hi))
     return list(range(count))
+
+
+# Where Qt keeps the options for CUPS, as [name, value, name, value, …] (its private PPK_CupsOptions).
+CUPS_OPTIONS = QPrintEngine.PrintEnginePropertyKey(0xfe00)
+
+
+def take_cups_pages(engine, count):
+    """The page indexes typed in the print dialog's "Pages" box, or None if it wasn't used.
+    Qt says "all pages" then, and leaves the pages to CUPS, to pick out of the whole document
+    once it has been sent. Here only those pages are drawn and sent, so they are taken out of
+    the options, or CUPS would pick again from among them; and the choice of odd or even pages
+    with them, which goes by the document's page numbers. None, too, where there is no CUPS."""
+    options = engine.property(CUPS_OPTIONS)
+    if not isinstance(options, (list, tuple)):
+        return None
+    pairs = list(zip(options[::2], options[1::2]))
+    ranges = QPageRanges.fromString(dict(pairs).get("page-ranges", ""))
+    if ranges.isEmpty():
+        return None
+    parity = {"odd": (1,), "even": (0,)}.get(dict(pairs).get("page-set"), (0, 1))
+    engine.setProperty(CUPS_OPTIONS, [s for pair in pairs if pair[0] not in ("page-ranges", "page-set") for s in pair])
+    return [i for i in range(count) if ranges.contains(i + 1) and (i + 1) % 2 in parity]
 
 
 def print_pages(p, doc, pages, progress=None):
@@ -133,7 +155,9 @@ def print_dialog(parent, doc, title, current=0, selected=()):
     arrange_dialog(dlg)
     if dlg.exec() != QPrintDialog.Accepted:
         return False
-    pages = [i for i in chosen_pages(p, count, current, selected) if 0 <= i < count]
+    pages = take_cups_pages(p.printEngine(), count)
+    if pages is None:
+        pages = [i for i in chosen_pages(p, count, current, selected) if 0 <= i < count]
     if not pages:
         return False
     bar = QProgressDialog("Sending pages to the printer…", "Cancel", 0, len(pages), parent)

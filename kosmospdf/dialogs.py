@@ -1,9 +1,11 @@
 """Dialogs: Bates numbering (one document, or several files), combine files, OCR, PDF/A, preferences."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import unicodedata
 
 import pymupdf as fitz
 from PySide6.QtCore import QEvent, QSettings, QSize, Qt, QTimer, Signal
@@ -26,6 +28,20 @@ def settings():
     return QSettings(QSettings.defaultFormat(), QSettings.UserScope, "kosmospdf", "kosmospdf")
 
 
+def setting(key, default):
+    """The saved setting as the kind of value the default is (text or a number), or the
+    default if what is saved can't be read as one: a settings file that was damaged, or edited
+    by hand, must not keep a dialog from opening. (Qt reads text with a bare comma as a list.)"""
+    v = settings().value(key, default)
+    if isinstance(default, str):
+        return v if isinstance(v, str) else default
+    try:
+        v = type(default)(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return v if abs(v) < 2 ** 31 else default      # more than Qt's number boxes can take; nor is nan less than it
+
+
 def carry_over_settings():
     """The app was called Kosmic PDF, and kept its settings (accepted terms, recent files,
     label presets and so on) under "kosmicpdf". The first time it runs under its new name,
@@ -42,11 +58,22 @@ def carry_over_settings():
     return bool(keys)
 
 
+# The Bates number is drawn in a base font, which has only the Latin-1 characters. Typographic
+# ones, as pasted from a word processor, become the plain ones they stand for.
+PLAIN = str.maketrans({**dict.fromkeys("\u2018\u2019\u201a\u201b\u2032", "'"), **dict.fromkeys("\u201c\u201d\u201e\u201f\u2033", '"'),
+                       **dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212\u00ad", "-"),
+                       **dict.fromkeys("\u00a0\u2007\u2009\u202f", " "), "\u2026": "..."})
+
+
+def plain(text):
+    return unicodedata.normalize("NFC", text).translate(PLAIN)     # NFC: an accent typed apart joins its letter
+
+
 def stamp_bates(doc, start, prefix, digits, suffix, position, font_size, margin, background):
     """Stamp sequential Bates numbers into page content. Returns the next number."""
     n = start
     for page in doc:
-        text = f"{prefix}{n:0{digits}d}{suffix}"
+        text = plain(f"{prefix}{n:0{digits}d}{suffix}")
         width = fitz.get_text_length(text, "helv", font_size)
         W, H = page.rect.width, page.rect.height
         vert, horiz = position.split()
@@ -68,18 +95,18 @@ class BatesFields(QWidget):
 
     def __init__(self):
         super().__init__()
-        s = settings()
-        self.prefix = QLineEdit(s.value("bates/prefix", ""))
-        self.start = QSpinBox(maximum=999_999_999, value=int(s.value("bates/next", 1)))
-        self.digits = QSpinBox(minimum=1, maximum=12, value=int(s.value("bates/digits", 6)))
-        self.suffix = QLineEdit(s.value("bates/suffix", ""))
+        self.replaceable = set()       # copies already in the folder that the user has agreed to replace (see number_files)
+        self.prefix = QLineEdit(setting("bates/prefix", ""))
+        self.start = QSpinBox(maximum=999_999_999, value=setting("bates/next", 1))
+        self.digits = QSpinBox(minimum=1, maximum=12, value=setting("bates/digits", 6))
+        self.suffix = QLineEdit(setting("bates/suffix", ""))
         self.position = QComboBox()
         self.position.addItems(POSITIONS)
-        self.position.setCurrentText(s.value("bates/position", "Bottom right"))
-        self.font_size = QDoubleSpinBox(minimum=4, maximum=48, value=float(s.value("bates/size", 10)))
-        self.margin = QDoubleSpinBox(minimum=0, maximum=144, value=float(s.value("bates/margin", 24)), suffix=" pt")
+        self.position.setCurrentText(setting("bates/position", "Bottom right"))
+        self.font_size = QDoubleSpinBox(minimum=4, maximum=48, value=setting("bates/size", 10.0))
+        self.margin = QDoubleSpinBox(minimum=0, maximum=144, value=setting("bates/margin", 24.0), suffix=" pt")
         self.background = QCheckBox("White box behind the number")
-        self.background.setChecked(s.value("bates/background", "false") == "true")
+        self.background.setChecked(setting("bates/background", "false") == "true")
         self.form = QFormLayout(self)
         self.form.setContentsMargins(0, 0, 0, 0)
         for label, w in (("Prefix", self.prefix), ("Start at", self.start), ("Digits", self.digits),
@@ -92,7 +119,15 @@ class BatesFields(QWidget):
             w.valueChanged.connect(self.changed)
 
     def fmt(self, n):
-        return f"{self.prefix.text()}{n:0{self.digits.value()}d}{self.suffix.text()}"
+        return plain(f"{self.prefix.text()}{n:0{self.digits.value()}d}{self.suffix.text()}")      # as stamp_bates does
+
+    def problem(self):
+        """Why the number can't be stamped as typed, or None."""
+        for c in self.fmt(0):
+            if not (" " <= c <= "~" or "\u00a1" <= c <= "\u00ff"):
+                return (f"The character “{c}” ({unicodedata.name(c, f'U+{ord(c):04X}').lower()}) can't be stamped in a "
+                        "Bates number. Take it out of the prefix or suffix.")
+        return None
 
     def values(self):
         return dict(prefix=self.prefix.text(), digits=self.digits.value(), suffix=self.suffix.text(),
@@ -119,6 +154,9 @@ class BatesDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Bates Numbering")
         self.page_count = page_count
+        # With all the files numbered, this one starts after the pages of the tabs before it.
+        tabs = parent.doc_tabs() if parent else []
+        self.pages_before = sum(t.pdoc.page_count for t in tabs[:tabs.index(parent.tab)]) if tabs else 0
         self.fields = BatesFields()
         self.start, self.fmt, self.values, self.remember = (self.fields.start, self.fields.fmt, self.fields.values,
                                                              self.fields.remember)
@@ -136,22 +174,36 @@ class BatesDialog(QDialog):
                              "Undo is available until you close the file."))
         lay.addWidget(buttons)
         self.fields.changed.connect(self._update)
+        self.all_docs.toggled.connect(self._update)
         self._update()
 
     def _update(self):
-        a = self.start.value()
+        a = self.start.value() + (self.pages_before if self.all_docs.isChecked() else 0)
         self.preview.setText(f"{self.fmt(a)}  …  {self.fmt(a + self.page_count - 1)} (this file)")
+
+    def accept(self):
+        problem = self.fields.problem()
+        if problem:
+            QMessageBox.information(self, "Bates Numbering", problem)
+            return
+        super().accept()
+
+
+def natural_key(path):
+    """Sorts files by name with the numbers in them as numbers: Exhibit 2 before Exhibit 10."""
+    return [int(s) if s.isdecimal() else s for s in re.split(r"(\d+)", os.path.basename(path).lower())]
 
 
 class FileList(QWidget):
     """Files to put in order: drag them, or Move Up / Move Down; Add Files, Sort by Name,
     and the Delete key to take the selected ones out. Each row shows label(path), the
-    file's name unless a dialog says otherwise."""
+    file's name unless a dialog says otherwise; or labels(), if given, returns every row's
+    text at once, for a dialog where one row's depends on the others."""
     changed = Signal()
 
-    def __init__(self, file_filter, label=os.path.basename):
+    def __init__(self, file_filter, label=os.path.basename, labels=None):
         super().__init__()
-        self.file_filter, self.label = file_filter, label
+        self.file_filter, self.label, self.labels = file_filter, label, labels
         self.list = QListWidget()
         self.list.setDragDropMode(QAbstractItemView.InternalMove)
         self.list.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -186,7 +238,7 @@ class FileList(QWidget):
             self.changed.emit()
 
     def add_files(self):
-        files, _ = QFileDialog.getOpenFileNames(self, "Add files", settings().value("last_dir", os.path.expanduser("~")),
+        files, _ = QFileDialog.getOpenFileNames(self, "Add files", setting("last_dir", os.path.expanduser("~")),
                                                 self.file_filter)
         if files:
             settings().setValue("last_dir", os.path.dirname(files[0]))
@@ -196,9 +248,9 @@ class FileList(QWidget):
         return [self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())]
 
     def relabel(self):
-        for i in range(self.list.count()):
-            it = self.list.item(i)
-            it.setText(self.label(it.data(Qt.UserRole)))
+        texts = self.labels() if self.labels else [self.label(f) for f in self.files()]
+        for i, text in enumerate(texts):
+            self.list.item(i).setText(text)
 
     def _remove(self):
         for it in self.list.selectedItems():
@@ -207,19 +259,21 @@ class FileList(QWidget):
 
     def _sort(self):
         items = sorted((self.list.takeItem(0) for _ in range(self.list.count())),
-                       key=lambda it: os.path.basename(it.data(Qt.UserRole)).lower())
+                       key=lambda it: natural_key(it.data(Qt.UserRole)))
         for it in items:
             self.list.addItem(it)
         self.changed.emit()
 
     def _move(self, step):
         rows = sorted((self.list.row(i) for i in self.list.selectedItems()), reverse=step > 0)
+        end = self.list.count() - 1 if step > 0 else 0
         for r in rows:
-            nr = r + step
-            if 0 <= nr < self.list.count():
-                it = self.list.takeItem(r)
-                self.list.insertItem(nr, it)
-                it.setSelected(True)
+            if r == end:           # nowhere to go, nor for a selected row next to it: a block at the end keeps its order
+                end -= step
+                continue
+            it = self.list.takeItem(r)
+            self.list.insertItem(r + step, it)
+            it.setSelected(True)
         self.changed.emit()
 
 
@@ -240,7 +294,7 @@ class CombineDialog(QDialog):
         self.page_size = QComboBox()
         self.page_size.addItems(list(PAGE_SIZES) + ["Image"])
         self.page_size.setItemText(len(PAGE_SIZES), "Image's own size")
-        self.page_size.setCurrentText(settings().value("images/page_size", "Letter"))
+        self.page_size.setCurrentText(setting("images/page_size", "Letter"))
         size_row = QHBoxLayout()
         size_row.addWidget(QLabel("Page size for images:"))
         size_row.addWidget(self.page_size)
@@ -290,6 +344,9 @@ def page_count(path):
         return None
 
 
+NOT_IN_NAMES = '\\/:*?"<>|'      # not allowed in a file's name on Windows; / would make it a path anywhere
+
+
 def bates_name(path, first_label, naming):
     stem = os.path.splitext(os.path.basename(path))[0]
     return NAMINGS[naming][1](stem, first_label) + ".pdf"
@@ -298,19 +355,28 @@ def bates_name(path, first_label, naming):
 def number_files(files, folder, naming, start, fields):
     """Bates number copies of files, in order, into folder: each continues the numbering
     from the one before. The originals aren't changed. `fields` gives the Bates
-    settings (BatesFields.values() and .fmt). Returns [(new path, first, last)] and the
-    next number."""
+    settings (BatesFields.values() and .fmt), and the existing files that may be replaced
+    (.replaceable): any other file in the way stops it with an error. Returns
+    [(new path, first, last)] and the next number."""
     os.makedirs(folder, exist_ok=True)
     done, n = [], start
     for f in files:
-        doc = load_any(f, "Letter")
         first = n
-        n = stamp_bates(doc, n, **fields.values())
         dst = os.path.join(folder, bates_name(f, fields.fmt(first), naming))
         tmp = dst + ".kosmospdf-tmp"
-        doc.save(tmp, garbage=3, deflate=True)
-        os.replace(tmp, dst)
-        doc.close()
+        try:
+            with load_any(f, "Letter") as doc:
+                n = stamp_bates(doc, n, **fields.values())
+                doc.save(tmp, garbage=3, deflate=True)
+            # Looked at now, not only when the dialog asked: a file may have more pages than it had
+            # then, which moves the names of those after it, or another file may have been put there.
+            if os.path.exists(dst) and os.path.realpath(dst) not in fields.replaceable:
+                raise FileExistsError(f"{os.path.basename(dst)} is already in {folder}, and was not among the files "
+                                      "to be replaced. It has been left as it was.")
+            os.replace(tmp, dst)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
         done.append((dst, first, n - 1))
     return done, n
 
@@ -324,12 +390,12 @@ class BatesFilesDialog(QDialog):
         self.setWindowTitle("Bates Number Files")
         self.resize(760, 640)
         self._pages = {}
-        self.list = FileList(PDFS_AND_IMAGES, label=self._label)
+        self.list = FileList(PDFS_AND_IMAGES, labels=self._labels)
         self.fields = BatesFields()
         self.naming = QComboBox()
         for key, (text, _) in NAMINGS.items():
             self.naming.addItem(text, key)
-        self.naming.setCurrentIndex(max(0, self.naming.findData(settings().value("bates/naming", "keep"))))
+        self.naming.setCurrentIndex(max(0, self.naming.findData(setting("bates/naming", "keep"))))
         self.folder = QLineEdit()
         browse = QPushButton("Choose…", clicked=self._choose_folder)
         folder_row = QHBoxLayout()
@@ -372,14 +438,15 @@ class BatesFilesDialog(QDialog):
             n += pages or 0
         return out
 
-    def _label(self, f):
-        for path, a, b in self.ranges():
-            if path == f:
-                if a is None:
-                    return f"{os.path.basename(f)}    (can't be read, or needs a password)"
+    def _labels(self):
+        out = []
+        for f, a, b in self.ranges():
+            if a is None:
+                rng = "(can't be read, or needs a password)"
+            else:
                 rng = self.fields.fmt(a) if a == b else f"{self.fields.fmt(a)} – {self.fields.fmt(b)}"
-                return f"{os.path.basename(f)}    {rng}"
-        return os.path.basename(f)
+            out.append(f"{os.path.basename(f)}    {rng}")
+        return out
 
     def _update(self):
         files = self.list.files()
@@ -390,7 +457,7 @@ class BatesFilesDialog(QDialog):
 
     def _choose_folder(self):
         d = QFileDialog.getExistingDirectory(self, "Save the numbered copies in", self.folder.text()
-                                             or settings().value("last_dir", os.path.expanduser("~")))
+                                             or setting("last_dir", os.path.expanduser("~")))
         if d:
             self.folder.setText(d)
 
@@ -413,6 +480,12 @@ class BatesFilesDialog(QDialog):
                     + "\n".join(unreadable))
         if not self.folder.text().strip():
             return "Choose a folder for the numbered copies."
+        if self.fields.problem():
+            return self.fields.problem()
+        bad = [c for c in self.fields.fmt(0) if c in NOT_IN_NAMES]
+        if bad and self.naming_key() != "keep":
+            return (f"A file's name can't have {bad[0]} in it. Take it out of the prefix or suffix, or keep each "
+                    "file's name.")
         sources = {os.path.realpath(f) for f in files}
         targets = [os.path.realpath(t) for t in self.targets()]
         if sources & set(targets):
@@ -435,6 +508,7 @@ class BatesFilesDialog(QDialog):
                                      "\n\nReplace them?", QMessageBox.Yes | QMessageBox.Cancel)
             if r != QMessageBox.Yes:
                 return
+        self.fields.replaceable = {os.path.realpath(t) for t in existing}
         settings().setValue("bates/naming", self.naming_key())
         super().accept()
 
@@ -456,11 +530,10 @@ class OcrDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle("OCR (Make Searchable)")
-        s = settings()
         self.langs = QListWidget()
         self.langs.setProperty("field", True)
         self.langs.setMaximumHeight(110)
-        chosen = (s.value("ocr/langs", "eng") or "eng").split("+")
+        chosen = (setting("ocr/langs", "eng") or "eng").split("+")
         for l in tesseract_languages():
             self.langs.addItem(l)
             it = self.langs.item(self.langs.count() - 1)
@@ -469,12 +542,13 @@ class OcrDialog(QDialog):
         self.skip = QRadioButton("Only pages without text (safe default)")
         self.redo = QRadioButton("Redo OCR on pages that already have an OCR layer")
         self.force = QRadioButton("Force: rasterize and OCR every page (loses vector text)")
-        {"redo": self.redo, "force": self.force}.get(s.value("ocr/mode"), self.skip).setChecked(True)
+        {"redo": self.redo, "force": self.force}.get(setting("ocr/mode", "skip"), self.skip).setChecked(True)
         self.deskew = QCheckBox("Straighten crooked scans (deskew)")
         self.rotate = QCheckBox("Turn pages that were scanned sideways or upside down")
         self.rotate.setChecked(True)
         self.pdfa = QCheckBox("Output as PDF/A-2b")
         self.redo.toggled.connect(lambda on: self.deskew.setEnabled(not on))
+        self.deskew.setEnabled(not self.redo.isChecked())      # it may have been the mode used last
         modes = QGroupBox("Pages")
         ml = QVBoxLayout(modes)
         for w in (self.skip, self.redo, self.force):
