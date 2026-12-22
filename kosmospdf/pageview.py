@@ -1,6 +1,7 @@
 """Continuous-scroll page view with the annotation tools."""
 import bisect
 import json
+import math
 import re
 import time
 from collections import OrderedDict
@@ -93,18 +94,26 @@ def nearest_char(chars, pt, max_dist=None):
     # Level with a line of text (within the middle of its height), the nearest character
     # is one on that line, however far along: past the end of a short line is still that
     # line, not the start of the next, whose taller box reaches up beside it.
-    spans = {}
+    # A line may run up or down the page (a page stored on its side, which reads upright
+    # once turned): then "along" and "across" are the other way about.
+    boxes = {}
     for r, _, line in chars:
-        a = spans.get(line)
-        spans[line] = (min(a[0], r.y0), max(a[1], r.y1)) if a else (r.y0, r.y1)
-    level = {line for line, (y0, y1) in spans.items() if abs(pt.y - (y0 + y1) / 2) <= 0.3 * (y1 - y0)}
+        a = boxes.get(line)
+        boxes[line] = [min(a[0], r.x0), min(a[1], r.y0), max(a[2], r.x1), max(a[3], r.y1), a[4] + 1] if a \
+            else [r.x0, r.y0, r.x1, r.y1, 1]
+    upright = {line for line, (x0, y0, x1, y1, n) in boxes.items() if n > 1 and y1 - y0 > x1 - x0}
+    level = set()
+    for line, (x0, y0, x1, y1, _) in boxes.items():
+        at, lo, hi = (pt.x, x0, x1) if line in upright else (pt.y, y0, y1)
+        if abs(at - (lo + hi) / 2) <= 0.3 * (hi - lo):
+            level.add(line)
     best, best_d = None, None
     for idx, (r, _, line) in enumerate(chars):
         if level and line not in level:
             continue
         dx = max(r.x0 - pt.x, 0, pt.x - r.x1)
         dy = max(r.y0 - pt.y, 0, pt.y - r.y1)
-        d = dy * 4 + dx   # prefer characters on the same line
+        d = dx * 4 + dy if line in upright else dy * 4 + dx   # prefer characters on the same line
         if best_d is None or d < best_d:
             best, best_d = idx, d
             if d == 0:
@@ -683,6 +692,8 @@ class PageView(QScrollArea):
     def step_zoom(self, steps, anchor=None):
         """Zoom in (steps > 0) or out by that many of ZOOM_LEVELS, about `anchor` (see set_zoom)."""
         z = self.zoom
+        if steps < 0 and z <= ZOOM_LEVELS[0]:      # a fit smaller than the smallest step: out is no further
+            return
         for _ in range(abs(steps)):
             if steps > 0:
                 z = next((lv for lv in ZOOM_LEVELS if lv > z * 1.01), ZOOM_LEVELS[-1])
@@ -1300,6 +1311,12 @@ class PageView(QScrollArea):
         if mime.hasFormat(MIME_PAGES):
             pos = self.canvas.mapFrom(self, e.position().toPoint())
             i = self.page_at(pos, slack=MARGIN)
+            if i is None and self.page_rects:
+                # Beside a page is that page; above the first one is before it.
+                i = min(range(len(self.page_rects)),
+                        key=lambda k: max(self.page_rects[k].top() - pos.y(), pos.y() - self.page_rects[k].bottom(), 0))
+                if pos.y() < self.page_rects[i].top() and i == 0:
+                    i = -1
             at = self.pdoc.page_count if i is None else i + 1
             self.pages_dropped.emit(mime_pdf_bytes(mime), at)
         elif mime.hasUrls():
@@ -1640,6 +1657,12 @@ class PageView(QScrollArea):
         self.pdoc.checkpoint()
         page = self.pdoc.doc[i]
         if ed.replace_xref is not None:
+            old = annot_of(page, ed.replace_xref)
+            if old and text.strip() and self._reword(page, old, ed, text):
+                self.pdoc.edited([i])
+                if self.editor is None:
+                    self.canvas.setFocus()
+                return
             self._forget_annot(i, ed.replace_xref)
             old = annot_of(page, ed.replace_xref)
             if old:
@@ -1656,6 +1679,37 @@ class PageView(QScrollArea):
         self.pdoc.edited([i])
         if self.editor is None:
             self.canvas.setFocus()
+
+    def _reword(self, page, annot, ed, text):
+        """Change the words of a note that isn't one of this app's plain ones (another
+        program's: its own font, colour, fill, or a box its text wraps in), keeping its look.
+        The box moves if the note was moved and grows downwards if the text needs the room.
+        False if it is a plain note, or can't be changed in place: it is then made afresh."""
+        doc = self.pdoc.doc
+        was, was_fs, was_at = ed.original
+        da = doc.xref_get_key(annot.xref, "DA")[1].strip("()").split()
+        vis = annot.rect * page.rotation_matrix
+        plain = ("/Helv" in da and da[:4] == ["0", "0", "0", "rg"] and doc.xref_get_key(annot.xref, "C")[0] == "null"
+                 and vis.width >= max(_helv().text_length(l, was_fs) for l in was.split("\n")) - 1)
+        if plain:
+            return False
+        fs = ed.font_size
+        # (Measured in Helvetica, with a little over: its own font may run wider.)
+        room = max(vis.width - 4, fs)
+        rows = sum(max(1, math.ceil(_helv().text_length(l, fs) * 1.1 / room)) for l in text.split("\n"))
+        dx, dy = ed.vis_pt.x - was_at[0], ed.vis_pt.y - was_at[1]
+        vis = fitz.Rect(vis.x0 + dx, vis.y0 + dy, vis.x1 + dx, max(vis.y1, vis.y0 + rows * fs * 1.25 + fs * 0.5) + dy)
+        try:
+            annot.set_rect(vis * page.derotation_matrix)
+            annot.set_info(content=text)
+            doc.xref_set_key(annot.xref, "RC", "null")     # styled text from before would no longer match
+            if fs != was_fs:
+                annot.update(fontsize=fs)
+            else:
+                annot.update()
+        except Exception:
+            return False
+        return True
 
     # --- find ---------------------------------------------------------------
     def find(self, term, match_case=False, whole_words=False):

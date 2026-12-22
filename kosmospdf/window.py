@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QFileDia
                                QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 from . import dialogs, labels, printing, renderer, updates
-from .core import (MIME_PAGES, MIME_TAB, REDACT_STYLES, PdfDocument, carried, claim_store, in_portal, is_image, load_any, mark_redaction, mime_pdf_bytes,
+from .core import (MIME_PAGES, MIME_TAB, REDACT_STYLES, PdfDocument, carried, claim_store, in_portal, is_image, is_signed, load_any, mark_redaction, mime_pdf_bytes,
                    pages_mime)
 from .pageview import HIGHLIGHT_COLORS, PageView
 from . import theme
@@ -843,7 +843,7 @@ class MainWindow(QMainWindow):
         state = [(path, os.path.exists(path)) for path in files]
         if state != self._recent_shown:
             for act, _ in self._recent_rows:
-                act.deleteLater()
+                act.setParent(None)         # (not deleted: a menu that is showing still has its rows on them)
             self._recent_shown, self._recent_rows = state, []
             for path, there in state:
                 act = QAction(os.path.basename(path).replace("&", "&&"), self)
@@ -1638,6 +1638,15 @@ class MainWindow(QMainWindow):
         if os.path.exists(path) and not os.access(path, os.W_OK) and QMessageBox.question(
                 self, "Save", f"{os.path.basename(path)} is marked read-only. Replace it anyway?") != QMessageBox.Yes:
             return False
+        if is_signed(tab.pdoc.doc) and not getattr(tab.pdoc, "signature_noted", False):
+            if QMessageBox.question(
+                    self, "Save", "This PDF is digitally signed. Saving it from here rewrites the file, so the "
+                    "signature will no longer show as valid"
+                    + (", and this replaces the signed original." if tab.pdoc.path and os.path.realpath(path) == os.path.realpath(tab.pdoc.path)
+                       else "; the signed original stays as it is.")
+                    + " Save anyway?") != QMessageBox.Yes:
+                return False
+            tab.pdoc.signature_noted = True     # asked once for this document
         n = tab.pdoc.redaction_count()
         if n:
             box = QMessageBox(QMessageBox.Warning, "Unapplied redactions",

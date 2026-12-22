@@ -1,6 +1,6 @@
 # Kosmos PDF
 
-A lightweight, free and open-source PDF viewer and editor for Linux and Windows, built
+A lightweight, free and open-source PDF viewer and editor for Linux, built
 with Qt (PySide6) and PyMuPDF. OCR and PDF/A use OCRmyPDF, Tesseract and Ghostscript.
 
 Kosmos PDF was called Kosmic PDF until version 0.3.7. An existing installation moves
@@ -12,19 +12,20 @@ still be edited.
 
 ## Installing
 
-Downloads for both systems are at https://kosmos.law/pdf/.
+Downloads are at https://kosmos.law/pdf/.
 
 **Linux:** as a Flatpak (it includes OCR and PDF/A support; see
 `packaging/flatpak/README.md`):
 
     flatpak install --user https://kosmos.law/flatpak/kosmospdf.flatpakref
 
-**Windows:** run `KosmosPDF-Setup.exe` from the
-[latest release](https://github.com/Kosmos-Law/pdf/releases/latest). It installs for
-the current user, OCR and PDF/A included; see `packaging/windows/README.md`.
+**Windows:** the Windows version is discontinued for now. Its last release is 0.5.4
+([installer](https://github.com/Kosmos-Law/pdf/releases/tag/v0.5.4)), which gets none of
+the later fixes. The packaging stays in `packaging/windows`, and its build
+(`.github/workflows/windows.yml`) now runs only when started by hand.
 
 **Updating:** Check for Updates, at the foot of the menu. The Flatpak installs the new version itself
-(Flatpak asks your leave the first time); on Windows it offers the new installer. The
+(Flatpak asks your leave the first time). The
 app looks for updates only when asked.
 
 **Linux, from source**, on Debian, Ubuntu, Linux Mint and the like (or download the ZIP

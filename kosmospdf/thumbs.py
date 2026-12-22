@@ -317,7 +317,7 @@ class ThumbPane(QListWidget):
         idx = self.indexAt(pos)
         if not idx.isValid():
             rect = lambda r: self.visualRect(self.model().index(r, 0))  # noqa: E731
-            if self.viewport().width() < 3 * self.gridSize().width():
+            if self._single_column():
                 best = min(range(n), key=lambda r: (rect(r).center() - pos).manhattanLength())
             elif pos.y() > rect(n - 1).bottom():
                 return n

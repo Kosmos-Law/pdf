@@ -11,12 +11,13 @@ import os
 import re
 import secrets
 import shutil
+import struct
 import tempfile
 import time
 
 import pymupdf as fitz
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QMimeData, QObject, Signal
-from PySide6.QtGui import QImageIOHandler, QImageReader
+from PySide6.QtGui import QImageIOHandler, QImageReader, QTransform
 
 MIME_PAGES = "application/x-kosmospdf-pages"    # PDF bytes of the dragged/copied pages
 MIME_SOURCE = "application/x-kosmospdf-source"  # "pid:doc_uid:i,j,k" so a drop knows where pages came from
@@ -382,6 +383,15 @@ def forget_alternatives(doc):
                 doc.xref_set_key(xref, key, "null")
 
 
+def is_signed(doc):
+    """Whether the PDF carries a digital signature. Any save here rewrites the whole file,
+    so the signature no longer vouches for it."""
+    try:
+        return doc.get_sigflags() > 0 and bool(doc.get_sigflags() & 1)
+    except Exception:
+        return False
+
+
 def carried(doc):
     """What a document holds beside its pages that could repeat their content: whether it
     has properties (a title, an author, keywords), and how many bookmarks and attached files."""
@@ -424,6 +434,34 @@ def is_image(path):
     return os.path.splitext(path)[1].lower() in IMAGE_EXTS
 
 
+# EXIF orientation -> (quarter turns clockwise, then mirrored left to right)
+_TURNS = {2: (0, True), 3: (2, False), 4: (2, True), 5: (1, True), 6: (1, False), 7: (3, True), 8: (3, False)}
+
+
+def _png_turn(data):
+    """How a PNG says it should be turned to be upright (its eXIf chunk), or None."""
+    try:
+        at = 8
+        while at + 8 <= len(data):
+            size, kind = struct.unpack(">I4s", data[at:at + 8])
+            if kind == b"IDAT":
+                return None
+            if kind == b"eXIf":
+                exif = data[at + 8:at + 8 + size]
+                e = "<" if exif[:2] == b"II" else ">"
+                first, = struct.unpack(e + "I", exif[4:8])
+                count, = struct.unpack(e + "H", exif[first:first + 2])
+                for k in range(count):
+                    tag, _, _, value = struct.unpack(e + "HHIH", exif[first + 2 + 12 * k:first + 12 + 12 * k])
+                    if tag == 0x0112:
+                        return _TURNS.get(value)
+                return None
+            at += 12 + size
+    except (struct.error, IndexError):
+        pass
+    return None
+
+
 def image_to_pdf(path, page_size="Letter"):
     """Return a PDF (fitz.Document) holding the image's page(s).
 
@@ -437,7 +475,18 @@ def image_to_pdf(path, page_size="Letter"):
     reader.setAutoTransform(True)
     if reader.imageCount() <= 1:
         img = reader.read()
-        if not img.isNull() and reader.transformation() != QImageIOHandler.TransformationNone:
+        turn = _png_turn(data) if ext == "png" else None      # (Qt doesn't read a PNG's orientation)
+        if turn and not img.isNull():
+            quarter, mirror = turn
+            if quarter:
+                img = img.transformed(QTransform().rotate(90 * quarter))
+            if mirror:
+                img = img.mirrored(True, False)
+            buf = QBuffer()
+            buf.open(QIODevice.WriteOnly)
+            img.save(buf, "PNG")
+            data = bytes(buf.data())
+        elif not img.isNull() and reader.transformation() != QImageIOHandler.TransformationNone:
             buf = QBuffer()
             buf.open(QIODevice.WriteOnly)
             img.save(buf, "JPEG", 92)
@@ -545,7 +594,11 @@ class PdfDocument(QObject):
         self.generation = 0           # bumped whenever cached renders may be stale wholesale
         self._versions = {}           # page xref -> edit counter, for render cache keys
         self._needs_ocr = {}          # page key -> page_needs_ocr(), so edits only recheck their pages
-        self._undo, self._redo = [], []
+        self._undo, self._redo = [], []     # (bytes, state) each
+        # Which state of the document this is, and which one is in the file: undoing back
+        # to what was saved is not a change to save again.
+        self._states = itertools.count(1)
+        self._state = self._saved = 0
 
     # --- identity / caching -------------------------------------------------
     @property
@@ -562,6 +615,10 @@ class PdfDocument(QObject):
             self._versions[xref] = self._versions.get(xref, 0) + 1
 
     def set_modified(self, value=True):
+        if not value:
+            self._saved = self._state
+        elif self._state == self._saved:
+            self._state = next(self._states)    # changed with no checkpoint: no longer what was saved
         if value != self.modified:
             self.modified = value
             self.modified_changed.emit(value)
@@ -603,9 +660,10 @@ class PdfDocument(QObject):
     # --- undo ---------------------------------------------------------------
     def checkpoint(self):
         self.settle()
-        self._undo.append(self.doc.tobytes())
+        self._undo.append((self.doc.tobytes(), self._state))
         del self._undo[:-UNDO_LIMIT]
         self._redo.clear()
+        self._state = next(self._states)
 
     def can_undo(self):
         return bool(self._undo)
@@ -616,17 +674,22 @@ class PdfDocument(QObject):
     def undo(self):
         self.settle()
         if self._undo:
-            self._redo.append(self.doc.tobytes())
-            self.replace(self._undo.pop(), checkpoint=False)
+            self._redo.append((self.doc.tobytes(), self._state))
+            self._step(self._undo.pop())
 
     def redo(self):
         self.settle()
         if self._redo:
-            self._undo.append(self.doc.tobytes())
-            self.replace(self._redo.pop(), checkpoint=False)
+            self._undo.append((self.doc.tobytes(), self._state))
+            self._step(self._redo.pop())
 
-    def replace(self, data, checkpoint=True):
-        """Swap in new document bytes (undo, OCR output, PDF/A output)."""
+    def _step(self, to):
+        data, state = to
+        self.replace(data, checkpoint=False, state=state)
+
+    def replace(self, data, checkpoint=True, state=None):
+        """Swap in new document bytes (undo, OCR output, PDF/A output). state: the state
+        these bytes are, when it is one the document has been in (undo and redo)."""
         if checkpoint:
             self.checkpoint()
         new = fitz.open("pdf", data)          # before the old one is let go: bytes that aren't a PDF leave it as it was
@@ -635,7 +698,14 @@ class PdfDocument(QObject):
         self.generation += 1
         self._versions.clear()
         self._needs_ocr.clear()
-        self.set_modified(True)
+        if state is None:
+            self.set_modified(True)
+        else:
+            self._state = state
+            if state == self._saved:
+                self.set_modified(False)
+            else:
+                self.set_modified(True)
         self.structure_changed.emit()
 
     # --- page operations ----------------------------------------------------

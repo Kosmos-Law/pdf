@@ -1,5 +1,10 @@
 # Kosmos PDF on Windows
 
+**Discontinued for now (December 2026).** The last Windows release is 0.5.4. The build no
+longer runs on a push or a tag, only when started by hand from the Actions page; the
+comment at the top of `.github/workflows/windows.yml` says how to bring it back. What
+follows describes the build as it was left.
+
 The Windows build is a folder made by PyInstaller, wrapped in an Inno Setup installer,
 and it includes OCR and PDF/A conversion: OCRmyPDF (frozen as `ocrmypdf.exe` beside the
 app), Tesseract and Ghostscript. Nothing else needs installing.

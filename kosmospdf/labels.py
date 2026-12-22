@@ -257,10 +257,10 @@ def next_designation(s):
     if s[-1].isalpha() and s[-1].isascii():
         head = s.rstrip("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
         letters = s[len(head):]
-        upper = letters.isupper()
-        letters = letters.upper()
-        # Letters count like spreadsheet columns: Z -> AA, AZ -> BA.
-        chars = list(letters)
+        # Letters count like spreadsheet columns: Z -> AA, AZ -> BA. Each keeps its case
+        # (Aa -> Ab), and a letter added at the front takes the first one's.
+        cases = [ch.isupper() for ch in letters]
+        chars = list(letters.upper())
         i = len(chars) - 1
         while i >= 0:
             if chars[i] != "Z":
@@ -270,8 +270,8 @@ def next_designation(s):
             i -= 1
         else:
             chars.insert(0, "A")
-        out = "".join(chars)
-        return head + (out if upper else out.lower())
+            cases.insert(0, cases[0])
+        return head + "".join(ch if up else ch.lower() for ch, up in zip(chars, cases))
     return s
 
 
@@ -527,6 +527,9 @@ class LabelDialog(QDialog):
 # the file carries (see exhibit_name). So do a word ("Exhibit List - ") and a date.
 NAME_PREFIX = re.compile(r"^Exhibit\s+(?!\d+([-._])\d+\1\d+\s)(?:[A-Z]{1,3}(?:[-.][A-Z]{1,3})*|(?=\S*\d)\S{1,12})\s+-\s+",
                          re.IGNORECASE)
+# A name that is a designation and nothing more, "Exhibit 3" or "Exhibit A": it has no name
+# of its own to keep. (One or two capitals only: "Exhibit Map" is a name.)
+NAME_ONLY = re.compile(r"^(?i:Exhibit)\s+(?!\d+([-._])\d+\1\d+$)(?:[A-Z]{1,2}|(?=\S*\d)\S{1,12})$")
 NAMINGS = OrderedDict([("exhibit", "Exhibit 3 - name.pdf"), ("keep", "Keep the file names")])
 DEFAULT_MARGIN = 18.0    # pt from the page's edge to the label
 
@@ -538,6 +541,8 @@ def exhibit_name(path, designation, naming="exhibit", carried=None):
     stem = os.path.splitext(os.path.basename(path))[0]
     if naming == "keep":
         return stem + ".pdf"
+    if NAME_ONLY.match(stem) or (carried and re.fullmatch(rf"Exhibit\s+{re.escape(carried)}", stem, re.IGNORECASE)):
+        return f"Exhibit {designation}.pdf"
     own = re.match(rf"(?:Exhibit\s+)?{re.escape(carried)}\s+-\s+", stem, re.IGNORECASE) if carried else None
     return f"Exhibit {designation} - {stem[own.end():] if own else NAME_PREFIX.sub('', stem, count=1)}.pdf"
 

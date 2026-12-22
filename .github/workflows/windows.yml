@@ -1,10 +1,14 @@
-# Builds the Windows installer (see packaging/windows/README.md): on every push to main
-# as a check, and on a version tag (v0.3.1) as a GitHub release carrying the installer.
+# Builds the Windows installer (see packaging/windows/README.md).
+#
+# The Windows version is discontinued for now (December 2026; 0.5.4 was its last release),
+# so this no longer runs on a push or a tag: only when started by hand from the Actions
+# page. To bring it back, restore the push triggers:
+#   push:
+#     branches: [main]
+#     tags: ["v*"]
+# A build on a version tag (v0.3.1) makes a GitHub release carrying the installer.
 name: Windows
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
   workflow_dispatch:
 permissions:
   contents: write

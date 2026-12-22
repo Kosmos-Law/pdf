@@ -2689,7 +2689,8 @@ for _bd_w in (330, 480, 640):
     _bd_drops[_bd_cols] = [(_bd_th.drop_index(QPoint(r_.center().x() + 5, _bd_r[6].center().y() - 5)),
                             _bd_th.drop_index(QPoint(r_.center().x() - 5, _bd_r[6].bottom() + 60))) for r_ in _bd_r[:_bd_cols]]
 check("with three columns, pages dropped beside or below the last page go after it", _bd_drops.get(3) == [(7, 7)] * 3, str(_bd_drops))
-check("with one or two columns they go where they did", _bd_drops.get(1) == [(6, 7)] and _bd_drops.get(2) == [(7, 6), (7, 7)],
+check("with one column they go where they did, and with two, below the last row is after the last page",
+      _bd_drops.get(1) == [(6, 7)] and _bd_drops.get(2) == [(7, 7), (7, 7)],
       str(_bd_drops))
 QMessageBox.question, QMessageBox.information, QMessageBox.warning, QMessageBox.exec = _bd_real
 for _bd_t in _bd_win.doc_tabs():
@@ -3171,6 +3172,134 @@ from PySide6.QtGui import QImageWriter as _QIW  # noqa: E402
 if b"webp" in [bytes(f) for f in _QIW.supportedImageFormats()]:
     _webp = os.path.join(OUT, "picture-063.webp"); _im = QImage(300, 200, QImage.Format_RGB32); _im.fill(0x2060c0); _im.save(_webp)
     check("a WebP picture opens as a page", _core.image_to_pdf(_webp, "Letter").page_count == 1)
+
+# --- 0.6.3: the small items left from the review -------------------------------------------------------------------------
+import struct as _struct, zlib as _zlib  # noqa: E402,E401
+from kosmospdf.labels import exhibit_name as _exname, next_designation as _nextd  # noqa: E402
+from kosmospdf import pageview as _pv  # noqa: E402
+
+# Undoing back to what is in the file is not a change to save.
+_up = os.path.join(OUT, "undo-saved-063.pdf")
+_d = fitz.open(); _d.new_page(); _d.new_page(); _d.save(_up); _d.close()
+w.open_files([_up]); _ut = w.tab; pump()
+_ut.pdoc.rotate([0], 90); w.save(_ut)
+_ut.pdoc.rotate([1], 90); _m1 = _ut.pdoc.modified
+_ut.pdoc.undo(); _m2 = _ut.pdoc.modified
+_ut.pdoc.undo(); _m3 = _ut.pdoc.modified
+_ut.pdoc.redo(); _m4 = _ut.pdoc.modified
+_ut.pdoc.redo(); _m5 = _ut.pdoc.modified
+_ut.pdoc.undo()
+_pg0 = _ut.pdoc.doc[0]; _pg0.add_highlight_annot(fitz.Rect(10, 10, 50, 20)); _ut.pdoc.edited([0])    # a change with no undo step
+_m6 = _ut.pdoc.modified
+_ut.pdoc.rotate([1], 90); _ut.pdoc.undo(); _m7 = _ut.pdoc.modified
+check("undoing back to the saved state leaves nothing to save; any other state does",
+      (_m1, _m2, _m3, _m4, _m5, _m6, _m7) == (True, False, True, False, True, True, True), str((_m1, _m2, _m3, _m4, _m5, _m6, _m7)))
+_ut.pdoc.set_modified(False); w.close_tab(_ut)
+
+check("a designation keeps each letter's case when it moves on", (_nextd("Aa"), _nextd("AZ"), _nextd("z"), _nextd("Z"), _nextd("12-a")) == ("Ab", "BA", "aa", "AA", "12-b"),
+      str((_nextd("Aa"), _nextd("AZ"), _nextd("z"), _nextd("Z"), _nextd("12-a"))))
+check("a file named only by its number is renamed, not given two prefixes",
+      (_exname("/x/Exhibit 3.pdf", "1"), _exname("/x/Exhibit A.pdf", "2"), _exname("/x/Exhibit Map.pdf", "1"),
+       _exname("/x/Exhibit 3 - Deed.pdf", "1"), _exname("/x/Exhibit 2024-01-05.pdf", "1"), _exname("/x/exhibit p-1.pdf", "P-2", carried="P-1"))
+      == ("Exhibit 1.pdf", "Exhibit 2.pdf", "Exhibit 1 - Exhibit Map.pdf", "Exhibit 1 - Deed.pdf", "Exhibit 1 - Exhibit 2024-01-05.pdf", "Exhibit P-2.pdf"),
+      str((_exname("/x/Exhibit 3.pdf", "1"), _exname("/x/Exhibit A.pdf", "2"), _exname("/x/Exhibit Map.pdf", "1"), _exname("/x/Exhibit 2024-01-05.pdf", "1"), _exname("/x/exhibit p-1.pdf", "P-2", carried="P-1"))))
+
+# A PNG that says it lies on its side (eXIf) is turned upright.
+_im = QImage(300, 200, QImage.Format_RGB32); _im.fill(0xffffff)
+for _x in range(40):
+    for _y in range(40):
+        _im.setPixel(_x, _y, 0xff0000)            # red at the picture's stored top left
+_plain = os.path.join(OUT, "plain-063.png"); _im.save(_plain)
+_raw = open(_plain, "rb").read()
+_exif = b"II*\x00\x08\x00\x00\x00" + _struct.pack("<H", 1) + _struct.pack("<HHIHH", 0x0112, 3, 1, 6, 0) + b"\x00\x00\x00\x00"
+_chunk = _struct.pack(">I", len(_exif)) + b"eXIf" + _exif + _struct.pack(">I", _zlib.crc32(b"eXIf" + _exif))
+_side = os.path.join(OUT, "sideways-063.png"); open(_side, "wb").write(_raw[:33] + _chunk + _raw[33:])
+_sd = _core.image_to_pdf(_side, "Image"); _pl = _core.image_to_pdf(_plain, "Image")
+_px = _sd[0].get_pixmap()
+check("a PNG marked as lying on its side is turned upright", _pl[0].rect.width > _pl[0].rect.height and _sd[0].rect.height > _sd[0].rect.width
+      and _px.pixel(_px.width - 10, 10)[:3] == (255, 0, 0) and _px.pixel(10, 10)[:3] == (255, 255, 255),
+      f"{_sd[0].rect} {_px.pixel(_px.width - 10, 10)}")
+
+# Text on a page stored on its side: a point just before a line's start is that line.
+_d = fitz.open(); _pg = _d.new_page(); _pg.set_rotation(90)
+_pg.insert_text(fitz.Point(100, 300) * _pg.derotation_matrix, "First line of words", fontsize=12, rotate=90)
+_pg.insert_text(fitz.Point(100, 318) * _pg.derotation_matrix, "Second line of rather more words", fontsize=12, rotate=90)
+_ch = _pv.page_chars(_pg)
+_first = [n for n, c in enumerate(_ch) if c[2] == _ch[0][2]]
+_c0 = (_ch[0][0] * _pg.rotation_matrix)
+_before = fitz.Point(_c0.x0 - 14, (_c0.y0 + _c0.y1) / 2) * _pg.derotation_matrix
+_cl = (_ch[_first[-1]][0] * _pg.rotation_matrix)
+_past = fitz.Point(_cl.x1 + 60, (_cl.y0 + _cl.y1) / 2) * _pg.derotation_matrix
+check("on a page stored on its side, just before a line's start is its first character, and past its end its last",
+      (_ch[0][0] * _pg.rotation_matrix).width < 20 and _pv.nearest_char(_ch, _before, max_dist=30) == 0
+      and _pv.nearest_char(_ch, _past) == _first[-1], f"{_pv.nearest_char(_ch, _before, max_dist=30)} {_pv.nearest_char(_ch, _past)} {_first[-1]}")
+
+# A note made in another program keeps its look when its words are changed.
+_np = os.path.join(OUT, "foreign-note-063.pdf")
+_d = fitz.open(); _pg = _d.new_page()
+_pg.add_freetext_annot(fitz.Rect(72, 72, 192, 130), "A red note that wraps inside its narrow box", fontsize=11, fontname="tiro",
+                       text_color=(1, 0, 0), fill_color=(1, 1, 0.8))
+_pg.add_freetext_annot(fitz.Rect(72, 300, 72 + fitz.get_text_length("Plain one", "helv", 12) + 12, 321), "Plain one", fontsize=12, fontname="helv", text_color=(0, 0, 0))
+_d.save(_np); _d.close()
+w.open_files([_np]); _nt = w.tab; _nv = _nt.view; pump()
+
+
+def _notes063():
+    _p = _nt.pdoc.doc[0]
+    return [(a.xref, a.info.get("content"), fitz.Rect(a.rect), _nt.pdoc.doc.xref_get_key(a.xref, "DA")[1]) for a in _p.annots()]
+
+
+_x0, _, _r0, _ = _notes063()[0]
+_p = _nt.pdoc.doc[0]; _nv.edit_freetext(0, _core.annot_of(_p, _x0)); pump()
+_nv.editor.setPlainText("A red note that wraps inside its narrow box, and now runs on for a good deal longer than it did"); _nv.editor.commit(); pump()
+_n1 = _notes063()
+_x1, _, _r1, _ = _n1[1]
+_p = _nt.pdoc.doc[0]; _nv.edit_freetext(0, _core.annot_of(_p, _x1)); pump()
+_nv.editor.setPlainText("Plain one, made longer"); _nv.editor.commit(); pump()
+_n2 = _notes063()
+_plain2 = [n for n in _n2 if n[1] == "Plain one, made longer"]
+check("changing the words of another program's note keeps its font, colour and width, and gives it room",
+      _n1[0][0] == _x0 and "longer than it did" in _n1[0][1] and "TiRo" in _n1[0][3] and _n1[0][3].startswith("1 0 0 rg")
+      and abs(_n1[0][2].width - _r0.width) < 0.5 and _n1[0][2].height > _r0.height and _nt.pdoc.modified, str(_n1[0]))
+check("one of the app's own notes is still fitted to its words", len(_plain2) == 1 and _plain2[0][2].width > _r1.width + 30, str(_n2))
+_nt.pdoc.set_modified(False); w.close_tab(_nt)
+
+# A digitally signed file: saving says what happens to the signature, once.
+_sp = os.path.join(OUT, "signed-063.pdf")
+_d = fitz.open(); _d.new_page()
+_d.xref_set_key(_d.pdf_catalog(), "AcroForm", "<</Fields[]/SigFlags 3>>"); _d.save(_sp); _d.close()
+_before_bytes = open(_sp, "rb").read()
+w.open_files([_sp]); _sg = w.tab; pump()
+_sg.pdoc.rotate([0], 90)
+_asked = []
+_real_question = QMessageBox.question
+QMessageBox.question = staticmethod(lambda *a, **k: (_asked.append(a[2]), QMessageBox.No)[1])
+_no = w.save(_sg)
+_kept = open(_sp, "rb").read() == _before_bytes
+QMessageBox.question = staticmethod(lambda *a, **k: (_asked.append(a[2]), QMessageBox.Yes)[1])
+w.save(_sg); _sg.pdoc.rotate([0], 90); w.save(_sg)
+QMessageBox.question = _real_question
+check("saving a digitally signed file says the signature will stop being valid, and No leaves the file alone",
+      _kept and len(_asked) == 2 and all("digitally signed" in q and "replaces the signed original" in q for q in _asked)
+      and fitz.open(_sp)[0].rotation == 180 and not _core.is_signed(t.pdoc.doc), f"{_kept} {_asked}")
+w.close_tab(_sg)
+
+# Pages dropped beside a page in the main view go after that page, not to the end.
+w.tabs.setCurrentWidget(t); pump()
+_got = []
+v.pages_dropped.connect(lambda data, at: _got.append(at))
+v.set_zoom(0.3); v.verticalScrollBar().setValue(0); pump()
+_r = v.page_rects[0]
+_at = v.mapFrom(v.canvas, QPoint(_r.right() + _pv.MARGIN + 30, _r.center().y()))
+_n063 = t.pdoc.page_count
+_mime063 = pages_mime(t.pdoc, [0])
+_beside063 = v.page_at(v.canvas.mapFrom(v, _at), slack=_pv.MARGIN) is None
+_ev063 = QDropEvent(QPointF(_at), Qt.CopyAction, _mime063, Qt.LeftButton, Qt.NoModifier)
+v.dropEvent(_ev063)
+pump()
+check("pages dropped beside the first page go after it, not to the end",
+      _got == [1] and _n063 > 2 and _beside063, f"{_got} {_n063} {t.pdoc.page_count} {_beside063}")
+t.pdoc.undo(); pump()
 
 w.tabs.setCurrentWidget(t)
 pump(200)
