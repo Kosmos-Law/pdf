@@ -45,10 +45,31 @@ def mark_redaction(page, rect):
     return a
 
 
+_store_doc = None    # id() of the document whose images and colour spaces MuPDF's store holds
+
+
+def claim_store(doc):
+    """Call before drawing or reading the content of a page of doc (get_pixmap, get_text,
+    search_for, get_image_info, apply_redactions, bake). MuPDF keeps decoded images and
+    colour spaces in one store for every open document, and looks a colour space up by how
+    it is written in the file: [/Indexed /DeviceRGB 255 5 0 R] in one document finds the
+    palette another document loaded under the same words, although "5 0 R" is a different
+    object there. Scans from one source number their objects alike, so with two of them
+    open a page would be drawn in the other file's palette, typically black or dark grey
+    with the text barely showing. So the store only ever holds one document's objects: it
+    is emptied whenever a different document is about to be read. The cost is decoding a
+    page's images again after switching tabs, and only for pages not already rendered."""
+    global _store_doc
+    if _store_doc != id(doc):
+        fitz.TOOLS.store_shrink(100)
+        _store_doc = id(doc)
+
+
 def page_needs_ocr(page):
     """True for a page that looks like a scan with no text layer: no text that can be
     selected or searched, and an image covering a good part of the page. (A blank page,
     or one with only a small logo, doesn't need OCR.)"""
+    claim_store(page.parent)
     if not page.get_images() or page.get_text("text").strip():
         return False
     # Added up, since some scanners store a page as several strips.
@@ -312,6 +333,7 @@ class PdfDocument(QObject):
         removed content can't be brought back into it. Each redacted area is left as a box
         in the given style (see REDACT_STYLES)."""
         doc = fitz.open("pdf", self.doc.tobytes())
+        claim_store(doc)
         for page in doc:
             areas = [fitz.Rect(a.rect) for a in page.annots(types=[fitz.PDF_ANNOT_REDACT])]
             if not areas:
@@ -328,6 +350,7 @@ class PdfDocument(QObject):
 
     def flatten(self):
         self.checkpoint()
+        claim_store(self.doc)
         self.doc.bake(annots=True, widgets=True)
         self.generation += 1
         self.set_modified(True)

@@ -12,7 +12,7 @@ from PySide6.QtGui import (QColor, QCursor, QFont, QFontMetricsF, QGuiApplicatio
 from PySide6.QtWidgets import QApplication, QFrame, QMenu, QScrollArea, QTextEdit, QToolButton, QWidget
 
 from . import labels
-from .core import MIME_PAGES, mark_redaction, mime_pdf_bytes, parse_da_fontsize
+from .core import MIME_PAGES, claim_store, mark_redaction, mime_pdf_bytes, parse_da_fontsize
 from .theme import NOTE_MENU_ICON, Colors, draw_page_shadow, lucide
 
 MARGIN = 12      # space around and between pages, in screen pixels
@@ -63,6 +63,7 @@ def movable(annot_type):
 def page_chars(page):
     """Characters in reading order as (rect, char, line_id), unrotated coords."""
     chars, line_id = [], 0
+    claim_store(page.parent)
     flags = fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_PRESERVE_LIGATURES | fitz.TEXT_MEDIABOX_CLIP
     for block in page.get_text("rawdict", flags=flags)["blocks"]:
         if block["type"] != 0:
@@ -715,6 +716,7 @@ class PageView(QScrollArea):
         k = (self.pdoc.key(i), round(self.zoom, 4), dpr)
         pm = self._cache.get(k)
         if pm is None:
+            claim_store(self.pdoc.doc)
             pix = self.pdoc.doc[i].get_pixmap(matrix=fitz.Matrix(self.zoom * dpr, self.zoom * dpr), alpha=False)
             img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy()
             pm = QPixmap.fromImage(img)

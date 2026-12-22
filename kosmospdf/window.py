@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QFileDia
                                QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 from . import dialogs, labels, printing, updates
-from .core import (MIME_PAGES, MIME_TAB, REDACT_STYLES, PdfDocument, is_image, load_any, mark_redaction, mime_pdf_bytes,
+from .core import (MIME_PAGES, MIME_TAB, REDACT_STYLES, PdfDocument, claim_store, is_image, load_any, mark_redaction, mime_pdf_bytes,
                    pages_mime)
 from .pageview import HIGHLIGHT_COLORS, PageView
 from . import theme
@@ -1820,6 +1820,7 @@ class MainWindow(QMainWindow):
                                         "Mark every occurrence of (not case-sensitive):")
         if not ok or not term.strip():
             return
+        claim_store(t.pdoc.doc)
         hits = [(i, r) for i in range(t.pdoc.page_count) for r in t.pdoc.doc[i].search_for(term)]
         if not hits:
             QMessageBox.information(self, "Search to Redact", f"“{term}” was not found.")

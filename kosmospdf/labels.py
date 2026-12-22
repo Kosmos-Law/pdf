@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QColorDialo
                                QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPushButton,
                                QRadioButton, QVBoxLayout, QWidget)
 
-from .core import load_any
+from .core import claim_store, load_any
 from .dialogs import FileList, PDFS_AND_IMAGES, POSITIONS, settings as app_settings
 
 # These two keep the app's former name (Kosmic PDF): they are saved inside every labelled
@@ -277,6 +277,7 @@ def label_pixmap(params, zoom, dpr=1.0):
     page = doc.new_page(width=w, height=h)
     add_label(page, fitz.Rect(0, 0, w, h), params)
     page = doc[0]       # reload, so the annotation just written is rendered
+    claim_store(doc)
     pix = page.get_pixmap(matrix=fitz.Matrix(zoom * dpr, zoom * dpr), alpha=True)
     img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGBA8888).copy()
     doc.close()

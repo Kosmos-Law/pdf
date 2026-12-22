@@ -4,7 +4,7 @@ from PySide6.QtCore import QItemSelectionModel, QPoint, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QDrag, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QAbstractItemView, QListView, QListWidget, QListWidgetItem
 
-from .core import MIME_PAGES, mime_pdf_bytes, pages_mime, parse_source
+from .core import MIME_PAGES, claim_store, mime_pdf_bytes, pages_mime, parse_source
 from .theme import Colors
 
 THUMB_W, THUMB_H = 120, 156
@@ -135,6 +135,7 @@ class ThumbPane(QListWidget):
                 continue
             page = self.pdoc.doc[i]
             z = min(THUMB_W / page.rect.width, THUMB_H / page.rect.height) * dpr
+            claim_store(self.pdoc.doc)
             pix = page.get_pixmap(matrix=fitz.Matrix(z, z), alpha=False)
             pm = QPixmap.fromImage(QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888).copy())
             pm.setDevicePixelRatio(dpr)

@@ -2249,6 +2249,49 @@ finally:
     updates.latest_release, updates.FlatpakUpdate, updates.FLATPAK_ID, updates.superseded = (
         real_latest, real_flatpak, real_id, real_superseded)
 
+# --- two scans open at once, each numbering its palette the same way ---------------------------------------------
+# MuPDF's store would give the second file the first one's palette (see core.claim_store).
+def palette_scan(name, paper):
+    """A one-page PDF whose page is a single indexed image, every pixel index 1, with
+    `paper` as palette entry 1. Built the same way each time, so two of them differ only
+    in the palette, which has the same object number in both."""
+    doc = fitz.open()
+    page = doc.new_page(width=200, height=200)
+    pal, img, con = doc.get_new_xref(), doc.get_new_xref(), doc.get_new_xref()
+    for xref, obj, data in (
+            (pal, "<<>>", bytes((90, 90, 90)) + bytes(paper)),
+            (img, f"<</Type/XObject/Subtype/Image/Width 2/Height 2/BitsPerComponent 8"
+                  f"/ColorSpace[/Indexed/DeviceRGB 1 {pal} 0 R]>>", b"\x01\x01\x01\x01"),
+            (con, "<<>>", b"200 0 0 200 0 0 cm /Im1 Do")):
+        doc.update_object(xref, obj)
+        doc.update_stream(xref, data, compress=False)
+    doc.xref_set_key(page.xref, "Resources", f"<</XObject<</Im1 {img} 0 R>>>>")
+    doc.xref_set_key(page.xref, "Contents", f"{con} 0 R")
+    path = os.path.join(OUT, name)
+    doc.save(path)
+    doc.close()
+    return path
+
+
+def paper_seen(tab):
+    pm = tab.view.render(0)
+    return pm.toImage().pixelColor(pm.width() // 2, pm.height() // 2).name()
+
+
+w.open_files([palette_scan("palette-dark.pdf", (20, 20, 20))])
+_dark_tab = w.tab
+pump(200)
+w.open_files([palette_scan("palette-white.pdf", (255, 255, 255))])
+_white_tab = w.tab
+pump(200)
+_thumb = _white_tab.thumbs.item(0).icon().pixmap(60, 60).toImage()
+check("two scans open together are each drawn in their own colours, pages and thumbnails",
+      paper_seen(_white_tab) == "#ffffff" and paper_seen(_dark_tab) == "#141414" and paper_seen(_white_tab) == "#ffffff"
+      and _thumb.pixelColor(_thumb.width() // 2, _thumb.height() // 2).name() == "#ffffff",
+      f"{paper_seen(_white_tab)} {paper_seen(_dark_tab)}")
+for _tab in (_dark_tab, _white_tab):
+    w.close_tab(_tab)
+
 w.tabs.setCurrentWidget(t)
 pump(200)
 w.grab().save(os.path.join(OUT, "04-final.png"))

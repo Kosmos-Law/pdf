@@ -7,6 +7,8 @@ from PySide6.QtGui import QImage, QPageLayout, QPainter
 from PySide6.QtPrintSupport import QAbstractPrintDialog, QPrintDialog, QPrinter
 from PySide6.QtWidgets import QApplication, QDialogButtonBox, QHBoxLayout, QProgressDialog
 
+from .core import claim_store
+
 PRINT_DPI = 300     # enough for crisp text and scans, without each page taking a great deal of memory
 
 _printer = None     # kept between prints, so the printer and settings chosen last time are offered again
@@ -72,6 +74,7 @@ def print_pages(p, doc, pages, progress=None):
             m = fitz.Matrix(zoom, zoom)
             if turn:
                 m.prerotate(-90)        # its top to the left, as printers turn landscape pages
+            claim_store(doc)
             pix = page.get_pixmap(matrix=m, alpha=False, colorspace=fitz.csGRAY if gray else fitz.csRGB)
             img = QImage(pix.samples, pix.width, pix.height, pix.stride,
                          QImage.Format_Grayscale8 if gray else QImage.Format_RGB888)
