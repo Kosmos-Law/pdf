@@ -13,8 +13,8 @@ settings, so they carry across files.
 
 Label Exhibit Files (LabelFilesDialog, label_files) labels a set of files in order, as
 Bates Number Files does: into copies, or the files themselves, renamed "Exhibit 3 -
-Contract.pdf". A file that already carries a label has it renumbered rather than
-doubled, so reordering the list and running it again renumbers the whole set, names
+Contract.pdf". A file that already carries a label on its first page has it renumbered
+rather than doubled (labels on later pages are other exhibits', and are left alone), so reordering the list and running it again renumbers the whole set, names
 and stickers together.
 
 MuPDF redraws a Stamp annotation in its own style (a red "Approved") whenever one of its
@@ -177,8 +177,9 @@ def _write_appearance(doc, page, xref, params):
                            f"/Matrix[{m.a:g} {m.b:g} {m.c:g} {m.d:g} 0 0]/Resources<</Font<</HeBo {fx} 0 R>>>>>>")
     doc.update_stream(apx, appearance(params))
     doc.xref_set_key(xref, "Name", "/" + LABEL_NAME)
-    doc.xref_set_key(xref, "Contents", _pdf_string(" ".join(s for s in (params["caption"].strip(),
-                                                                         params["designation"].strip()) if s)))
+    # (Contents is text for the reader's program, not for the font, so any character can go in it.)
+    doc.xref_set_key(xref, "Contents", fitz.get_pdf_str(" ".join(s for s in (params["caption"].strip(),
+                                                                             params["designation"].strip()) if s)))
     doc.xref_set_key(xref, "Subj", "(Exhibit Label)")
     doc.xref_set_key(xref, LABEL_KEY, "<" + json.dumps(params).encode().hex() + ">")
 
@@ -187,7 +188,12 @@ def set_label_rect(page, xref, vis_rect):
     """Put the label at vis_rect (page coordinates as displayed, i.e. after rotation) by
     editing its /Rect directly, which MuPDF doesn't take as a reason to redraw it."""
     doc = page.parent
-    r = fitz.Rect(vis_rect) * page.derotation_matrix * page.transformation_matrix
+    # /Rect is in the file's own coordinates, so this undoes MuPDF's transform from those to the page
+    # as displayed: rotation, crop, origin and UserUnit together. (PyMuPDF's transformation_matrix is
+    # the same thing only on an unrotated page; on a rotated one it leaves out the crop and the origin.)
+    ctm = fitz.mupdf.FzMatrix()
+    fitz.mupdf.pdf_page_transform(page._pdf_page(), fitz.mupdf.FzRect(fitz.mupdf.FzRect.Fixed_UNIT), ctm)
+    r = fitz.Rect(vis_rect) * ~fitz.Matrix(ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f)
     doc.xref_set_key(xref, "Rect", f"[{r.x0:g} {r.y0:g} {r.x1:g} {r.y1:g}]")
 
 
@@ -243,7 +249,7 @@ def next_designation(s):
     s = s.strip()
     if not s:
         return s
-    if s[-1].isdigit():
+    if s[-1].isdigit() and s[-1].isascii():       # (² counts as a digit too, but not as a number)
         head = s.rstrip("0123456789")
         digits = s[len(head):]
         return head + str(int(digits) + 1).zfill(len(digits))
@@ -266,6 +272,19 @@ def next_designation(s):
         out = "".join(chars)
         return head + (out if upper else out.lower())
     return s
+
+
+def designation_problem(s):
+    """Why a set of files can't be numbered on from this designation, or None: each file
+    needs the next one after it, and it goes into the file's name."""
+    s = s.strip()
+    if not s:
+        return "Give the first file its number or letter (Start at)."
+    if re.search(r'[<>:"/\\|?*\x00-\x1f]', s):
+        return f'"{s}" can\'t be used to number files: a file name can\'t contain any of < > : " / \\ | ? *'
+    if next_designation(s) == s:
+        return f'"{s}" can\'t be numbered on from. It has to end in a number or a letter: 1, A, 12-A, P-1.'
+    return None
 
 
 def label_pixmap(params, zoom, dpr=1.0):
@@ -501,36 +520,37 @@ class LabelDialog(QDialog):
 
 
 # --- Label Exhibit Files: a set of files, labelled and named in order ----------------------
-# A file name's existing designation prefix, "Exhibit 3 - " or "3 - ", which is replaced
-# when the file is labelled (so renumbering doesn't pile prefixes up).
-NAME_PREFIX = re.compile(r"^(?:Exhibit\s+)?(\d{1,4}|[A-Za-z]{1,3}|\d{1,4}-[A-Za-z]{1,3})\s+-\s+", re.IGNORECASE)
+# A file name's existing designation prefix, "Exhibit 3 - ", "Exhibit P-1 - " or "Exhibit 12A - ",
+# which is replaced when the file is labelled (so renumbering doesn't pile prefixes up). Without
+# the word Exhibit it could be anything ("Doe - ", "2024 - "), so it stays, unless it is the label
+# the file carries (see exhibit_name). So do a word ("Exhibit List - ") and a date.
+NAME_PREFIX = re.compile(r"^Exhibit\s+(?!\d+([-._])\d+\1\d+\s)(?:[A-Z]{1,3}(?:[-.][A-Z]{1,3})*|(?=\S*\d)\S{1,12})\s+-\s+",
+                         re.IGNORECASE)
 NAMINGS = OrderedDict([("exhibit", "Exhibit 3 - name.pdf"), ("keep", "Keep the file names")])
 DEFAULT_MARGIN = 18.0    # pt from the page's edge to the label
 
 
-def exhibit_name(path, designation, naming="exhibit"):
+def exhibit_name(path, designation, naming="exhibit", carried=None):
     """The labelled file's name: 'Exhibit 3 - Contract.pdf', with any designation the
-    name already carried replaced; or the name kept, as a PDF."""
+    name already had replaced; or the name kept, as a PDF. carried is the designation of
+    the label the file has now, if any: a name that starts with it is known to be numbered."""
     stem = os.path.splitext(os.path.basename(path))[0]
     if naming == "keep":
         return stem + ".pdf"
-    return f"Exhibit {designation} - {NAME_PREFIX.sub('', stem, count=1)}.pdf"
+    own = re.match(rf"(?:Exhibit\s+)?{re.escape(carried)}\s+-\s+", stem, re.IGNORECASE) if carried else None
+    return f"Exhibit {designation} - {stem[own.end():] if own else NAME_PREFIX.sub('', stem, count=1)}.pdf"
 
 
 def file_labels(path):
-    """The designations of the labels a file already carries, in page order; [] if none,
-    or if the file can't be read."""
+    """The designations of the labels on a file's first page (the first of them is the
+    file's own, see label_file); [] if none, or if the file can't be read."""
     try:
         with load_any(path) as doc:
-            if doc.needs_pass:
+            if doc.needs_pass or not doc.page_count:
                 return []
-            out = []
-            for page in doc:
-                for a in page.annots(types=[fitz.PDF_ANNOT_STAMP]):
-                    params = label_params(doc, a.xref) if is_label(a) else None
-                    if params:
-                        out.append(params["designation"])
-            return out
+            page = doc[0]
+            found = [label_params(doc, a.xref) for a in page.annots(types=[fitz.PDF_ANNOT_STAMP]) if is_label(a)]
+            return [params["designation"] for params in found if params]
     except Exception:
         return []
 
@@ -546,28 +566,34 @@ def corner_rect(page, params, position, margin):
 
 
 def label_file(src, dst, params, position, margin):
-    """Label one file into dst (a path to write): a label it already has is changed to
-    params in place; otherwise one goes in the given corner of the first page. Returns
-    True if the file was already labelled."""
+    """Label one file into dst (a path to write): the label its first page already has is
+    changed to params in place; otherwise one goes in the given corner of that page. Any
+    other label is left as it is: in a combined PDF, each marks an exhibit of its own.
+    Returns True if the file was already labelled."""
     doc = load_any(src)
     had = False
-    for page in doc:
-        for a in list(page.annots(types=[fitz.PDF_ANNOT_STAMP])):
-            if is_label(a):
-                update_label(page, a.xref, params)
-                had = True
-    if not had and doc.page_count:
+    if doc.page_count:
         page = doc[0]
-        add_label(page, corner_rect(page, params, position, margin), params)
+        own = next((a.xref for a in page.annots(types=[fitz.PDF_ANNOT_STAMP]) if is_label(a)), None)
+        had = own is not None
+        if had:
+            update_label(page, own, params)
+        else:
+            add_label(page, corner_rect(page, params, position, margin), params)
     doc.save(dst, garbage=3, deflate=True)
     doc.close()
     return had
 
 
+def _ext(path):
+    return os.path.splitext(path)[1].lower()
+
+
 def label_files(files, targets, params, position, margin, in_place=False, progress=None):
     """Label files in order into targets (one path per file), each numbered on from the
     one before, starting at params["designation"]. With in_place, the files themselves
-    are replaced (and renamed) rather than copied. Every file is written to a temporary
+    are replaced (and renamed) rather than copied; an image is kept beside the PDF made
+    of it, since the PDF is no substitute for the original. Every file is written to a temporary
     name first and nothing is replaced until all have succeeded, so a failure midway
     leaves the files as they were. Returns [(target, designation, was already labelled)]."""
     temps, done, designation = [], [], params["designation"]
@@ -577,8 +603,8 @@ def label_files(files, targets, params, position, margin, in_place=False, progre
                 progress(k, src)
             os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
             tmp = dst + ".kosmospdf-tmp"
+            temps.append(tmp)                 # before it is written, so that a half-written one is cleared away too
             had = label_file(src, tmp, dict(params, designation=designation), position, margin)
-            temps.append(tmp)
             done.append((dst, designation, had))
             designation = next_designation(designation)
     except Exception:
@@ -592,7 +618,7 @@ def label_files(files, targets, params, position, margin, in_place=False, progre
     aside, placed = [], []
     try:
         if in_place:
-            for src in dict.fromkeys(os.path.realpath(f) for f in files):
+            for src in dict.fromkeys(os.path.realpath(f) for f, t in zip(files, targets) if _ext(f) == _ext(t)):
                 if os.path.exists(src):
                     os.replace(src, src + ".kosmospdf-old")
                     aside.append(src)
@@ -628,18 +654,33 @@ def designations(files, start):
     return out
 
 
-def targets_for(files, start, naming="exhibit", in_place=True, folder=""):
-    """Where each labelled file is written: beside the file itself (in place), or in folder."""
-    return [os.path.join(os.path.dirname(f) if in_place else folder, exhibit_name(f, d, naming))
+def targets_for(files, start, naming="exhibit", in_place=True, folder="", carried=None):
+    """Where each labelled file is written: beside the file itself (in place), or in folder.
+    carried is {file: the designation of the label it has now}, for those that have one."""
+    carried = carried or {}
+    return [os.path.join(os.path.dirname(f) if in_place else folder, exhibit_name(f, d, naming, carried.get(f)))
             for f, d in designations(files, start)]
+
+
+def folder_problem(folder):
+    """Why files can't be written in folder (which is made if need be), or None."""
+    path = os.path.abspath(folder)
+    while not os.path.lexists(path) and os.path.dirname(path) != path:
+        path = os.path.dirname(path)
+    if not os.path.isdir(path):
+        return f"{path} is not a folder."
+    if not os.access(path, os.W_OK | os.X_OK):
+        return f"Files can't be saved in {path}: you don't have permission to write there."
+    return None
 
 
 def files_problem(files, targets, start, in_place, folder=""):
     """Why the files can't be labelled as set up, or None."""
     if not files:
         return "Add the files to label first."
-    if not start:
-        return "Give the first file its number or letter (Start at)."
+    problem = designation_problem(start)
+    if problem:
+        return problem
     sources = {os.path.realpath(f) for f in files}
     targets = [os.path.realpath(t) for t in targets]
     if len(set(targets)) < len(targets):
@@ -648,9 +689,14 @@ def files_problem(files, targets, start, in_place, folder=""):
         clash = [t for t in targets if os.path.exists(t) and t not in sources]
         if clash:
             return ("That would replace a file that isn't in the list:\n" + "\n".join(os.path.basename(t) for t in clash[:8]))
-        return None
+        return next(filter(None, map(folder_problem, dict.fromkeys(os.path.dirname(t) for t in targets))), None)
     if not folder.strip():
         return "Choose a folder for the labelled copies."
+    problem = folder_problem(folder)
+    if problem:
+        return problem
+    if any(os.path.isdir(t) for t in targets):
+        return "There is a folder in the way, with the name of a labelled copy. Choose another folder."
     if sources & set(targets):
         return "That would save over an original file. Choose another folder, or label the files where they are."
     return None
@@ -685,6 +731,7 @@ class LabelFilesDialog(QDialog):
         self.naming.setCurrentIndex(max(0, self.naming.findData(self.settings.value("label_files/naming", "exhibit"))))
         self.copies = QRadioButton("Labelled copies, saved in")
         self.in_place = QRadioButton("The files themselves, labelled and renamed where they are")
+        self.in_place.setToolTip("An image is kept, with the labelled PDF made of it beside it")
         (self.copies if self.settings.value("label_files/in_place", "true") == "false" else self.in_place).setChecked(True)
         self.folder = QLineEdit()
         browse = QPushButton("Choose…", clicked=self._choose_folder)
@@ -706,7 +753,7 @@ class LabelFilesDialog(QDialog):
         buttons.rejected.connect(self.reject)
         lay = QVBoxLayout(self)
         lay.addWidget(QLabel("Drag to set the order: the numbering runs top to bottom. Delete takes the selected files "
-                             "out.\nA file that already carries a label is renumbered rather than given a second one, "
+                             "out.\nA file whose first page already has a label is renumbered rather than given a second one, "
                              "so to renumber a set, put the files in their new order and label them again."))
         lay.addWidget(self.list, 1)
         lay.addWidget(self.fields)
@@ -729,16 +776,17 @@ class LabelFilesDialog(QDialog):
         return designations(self.list.files(), self.fields.params()["designation"])
 
     def targets(self):
-        return targets_for(self.list.files(), self.fields.params()["designation"], self.naming_key(),
-                           self.in_place.isChecked(), self.folder.text())
+        files = self.list.files()
+        return targets_for(files, self.fields.params()["designation"], self.naming_key(), self.in_place.isChecked(),
+                           self.folder.text(), {f: self._existing_of(f)[0] for f in files if self._existing_of(f)})
 
     def _label(self, f):
         for (path, d), target in zip(self.designations(), self.targets()):
             if path == f:
                 name = os.path.basename(target)
                 old = self._existing_of(f)
-                if old and old != [d] * len(old):
-                    note = f"    (now labelled {', '.join(old)})"
+                if old and old[0] != d:
+                    note = f"    (now labelled {old[0]})"
                 elif not old:
                     note = "    (no label yet)"
                 else:
@@ -752,7 +800,8 @@ class LabelFilesDialog(QDialog):
             self.folder.setText(os.path.join(os.path.dirname(files[0]), "Exhibits"))
         self.folder.setEnabled(self.copies.isChecked())
         d = self.fields.params()["designation"]
-        self.example.setText("e.g. " + exhibit_name(files[0] if files else "Contract.pdf", d, self.naming_key()))
+        self.example.setText("e.g. " + (os.path.basename(self.targets()[0]) if files
+                                        else exhibit_name("Contract.pdf", d, self.naming_key())))
         self.list.relabel()
 
     def _choose_folder(self):

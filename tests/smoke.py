@@ -1459,7 +1459,7 @@ check("Label Exhibit Files sits in the Tools menu after Bates Number Files",
 check("file names get the designation, replacing one they already carry, and leave dates alone",
       labels.exhibit_name("/x/Contract.pdf", "3") == "Exhibit 3 - Contract.pdf"
       and labels.exhibit_name("/x/Exhibit 7 - Contract.pdf", "3") == "Exhibit 3 - Contract.pdf"
-      and labels.exhibit_name("/x/B - Memo.pdf", "A") == "Exhibit A - Memo.pdf"
+      and labels.exhibit_name("/x/B - Memo.pdf", "A", carried="B") == "Exhibit A - Memo.pdf"
       and labels.exhibit_name("/x/2024-01-05 - Letter.pdf", "2") == "Exhibit 2 - 2024-01-05 - Letter.pdf"
       and labels.exhibit_name("/x/scan.png", "2", "keep") == "scan.pdf")
 lbl_dir = os.path.join(work, "lbl")
@@ -2496,6 +2496,148 @@ _gap = next(i for i, c in enumerate(_ch) if c[1] == " ")
 check("past the end of a short line, the nearest character is that line's last, not one on the next line",
       _ch[_end][2] == _ch[0][2] and _ch[_end][1] == "e")
 check("a double-click on the space between two words takes neither word", word_bounds(_ch, _gap) == (_gap, _gap))
+
+# --- 0.6.3: exhibit labels on cropped pages, file names, the label command -------------------------------------------
+_lbdir = os.path.join(OUT, "labels-lb"); shutil.rmtree(_lbdir, ignore_errors=True); os.makedirs(_lbdir)
+
+
+def _lb_drawn(doc):
+    """Where the (yellow) label is really drawn on the first page, from the rendered pixels."""
+    pix = doc[0].get_pixmap(alpha=False)
+    s, n, wd = pix.samples, pix.n, pix.stride
+    rows = [y for y in range(pix.height) if b"\xff\xff\xa6" in s[y * wd:(y + 1) * wd]]
+    cols = [x for x in range(pix.width)
+            if any(s[y * wd + x * n:y * wd + x * n + 3] == b"\xff\xff\xa6" for y in rows[::4])]
+    return (cols[0], rows[0], cols[-1] + 1, rows[-1] + 1) if rows and cols else None
+
+
+def _lb_off(got, center):
+    """Whether the drawn label is anything but upright, whole (1.25 by 0.75 inch) and centred there."""
+    return got is None or any(abs(a - b) > 4 for a, b in
+                              zip(got, (center[0] - 45, center[1] - 27, center[0] + 45, center[1] + 27)))
+
+
+_lb_wrong = {"placed": [], "edited": [], "turned": []}
+for _lb_boxes in ({}, {"CropBox": "[50 60 500 700]"}, {"CropBox": "[0 0 500 700]"}, {"MediaBox": "[-20 -30 592 762]"},
+                  {"MediaBox": "[-20 -30 592 762]", "CropBox": "[30 40 500 700]"}, {"CropBox": "[50 60 300 400]", "UserUnit": "2"}):
+    for _lb_rot in (0, 90, 180, 270):
+        _lb_d = fitz.open(); _lb_x = _lb_d.new_page(width=612, height=792).xref
+        for _lb_k, _lb_val in _lb_boxes.items():
+            _lb_d.xref_set_key(_lb_x, _lb_k, _lb_val)
+        _lb_d.xref_set_key(_lb_x, "Rotate", str(_lb_rot))
+        _lb_d = fitz.open("pdf", _lb_d.tobytes()); _lb_pg = _lb_d[0]
+        _lb_xref = _labels.add_label(_lb_pg, _labels.label_rect_at(_lb_pg, fitz.Point(200, 120), _labels.DEFAULTS), _labels.DEFAULTS)
+        _lb_got = _lb_drawn(_lb_d)
+        if _lb_off(_lb_got, (200, 120)):
+            _lb_wrong["placed"].append((_lb_boxes, _lb_rot, _lb_got))
+        _lb_pg = _lb_d[0]
+        for _lb_n in "23":
+            _labels.update_label(_lb_pg, _lb_xref, dict(_labels.DEFAULTS, designation=_lb_n))
+        _lb_got = _lb_drawn(_lb_d)
+        if _lb_off(_lb_got, (200, 120)):
+            _lb_wrong["edited"].append((_lb_boxes, _lb_rot, _lb_got))
+        _lb_pg = _lb_d[0]; _lb_h = _lb_pg.rect.height
+        _lb_pg.set_rotation((_lb_rot + 90) % 360); _labels.fix_rotation(_lb_pg)
+        _lb_got = _lb_drawn(_lb_d)
+        if _lb_off(_lb_got, (_lb_h - 120, 200)):         # a quarter turn clockwise takes (x, y) to (height - y, x)
+            _lb_wrong["turned"].append((_lb_boxes, _lb_rot, _lb_got))
+check("a label is drawn where it is put, whatever the page's rotation, crop, origin or unit", not _lb_wrong["placed"],
+      str(_lb_wrong["placed"][:3]))
+check("…stays there when it is edited", not _lb_wrong["edited"], str(_lb_wrong["edited"][:3]))
+check("…and stays there, upright, when the page is rotated", not _lb_wrong["turned"], str(_lb_wrong["turned"][:3]))
+_lb_d = fitz.open(); _lb_pg = _lb_d.new_page()
+_lb_xref = _labels.add_label(_lb_pg, fitz.Rect(20, 20, 110, 74), dict(_labels.DEFAULTS, caption="Plaintiff\u2019s (Joint) Exhibit \u00e9"))
+check("a curly apostrophe in a caption survives in the annotation's text",
+      _lb_d[0].load_annot(_lb_xref).info["content"] == "Plaintiff\u2019s (Joint) Exhibit \u00e9 1", _lb_d.xref_get_key(_lb_xref, "Contents")[1])
+
+
+def _lb_pdf(name, pages=1, marks=()):
+    """A PDF in the test's folder, with labels given as (page index, designation)."""
+    d = fitz.open()
+    for k in range(pages):
+        d.new_page().insert_text((72, 100), f"{name} {k}")
+    for k, designation in marks:
+        _labels.add_label(d[k], fitz.Rect(20, 20, 110, 74), dict(_labels.DEFAULTS, designation=designation))
+    d.save(os.path.join(_lbdir, name)); d.close()
+    return os.path.join(_lbdir, name)
+
+
+_lb_terms = dialogs.settings().value("terms/accepted")
+dialogs.accept_terms()          # as the command line needs; put back at the end of this block
+_lb_f = _lb_pdf("Combined.pdf", 3, ((0, "1"), (1, "2"), (2, "3")))
+_lb_g = _lb_pdf("Later.pdf", 2, ((1, "5"),))
+_lb_res = label_cli("apply", _lb_f, _lb_g, "--start", "7", "--in-place", "--naming", "keep")
+_lb_show = [[(x["page"], x["designation"]) for x in f["labels"]] for f in label_cli("show", _lb_f, _lb_g)[1]["files"]]
+check("labelling a combined PDF changes the label on its first page only, and reports the others as left alone",
+      _lb_show == [[(1, "7"), (2, "2"), (3, "3")], [(1, "8"), (2, "5")]]
+      and [(f["relabelled"], f["previous_designations"], [x["designation"] for x in f["other_labels"]]) for f in _lb_res[1]["files"]]
+      == [(True, ["1"], ["2", "3"]), (False, [], ["5"])], f"{_lb_show} {_lb_res}")
+
+_lb_same = ("Doe - Affidavit", "2024 - Tax Return", "NDA - Acme", "Exhibit List - Smith", "Exhibit 2024-01-05 - Letter")
+check("naming a file keeps the words, years and dates its name starts with",
+      all(_labels.exhibit_name(f"/x/{s}.pdf", "1") == f"Exhibit 1 - {s}.pdf" for s in _lb_same),
+      str([_labels.exhibit_name(f"/x/{s}.pdf", "1") for s in _lb_same]))
+check("an earlier Exhibit prefix is replaced, whatever form its number takes, and so is the file's own label",
+      all(_labels.exhibit_name(f"/x/Exhibit {s} - Letter.pdf", "1") == "Exhibit 1 - Letter.pdf"
+          for s in ("7", "B", "AA", "P-1", "12A", "12-A", "A-B", "3.2"))
+      and _labels.exhibit_name("/x/2024 - Letter.pdf", "1", carried="2024") == "Exhibit 1 - Letter.pdf"
+      and _labels.exhibit_name("/x/Exhibit Pl 3 - Letter.pdf", "1", carried="Pl 3") == "Exhibit 1 - Letter.pdf")
+_lb_f, _lb_g = _lb_pdf("Contract.pdf"), _lb_pdf("Letter.pdf")
+_lb_one = label_cli("apply", _lb_f, _lb_g, "--start", "P-1", "--in-place")[1]["files"]
+_lb_two = label_cli("apply", _lb_one[1]["file"], _lb_one[0]["file"], "--start", "P-1", "--in-place")[1]["files"]
+check("running P-1, P-2 again in another order swaps the names, without piling prefixes up",
+      [os.path.basename(f["file"]) for f in _lb_two] == ["Exhibit P-1 - Letter.pdf", "Exhibit P-2 - Contract.pdf"]
+      and all(os.path.exists(f["file"]) for f in _lb_two), str(_lb_two))
+
+_lb_f, _lb_g = _lb_pdf("One.pdf"), _lb_pdf("Two.pdf")
+_lb_before = sorted(os.listdir(_lbdir))
+_lb_bad = {s: label_cli("apply", _lb_f, _lb_g, "--start", s, "--in-place") for s in ("3/4", "3\\4", "3:4", "(1)", "1.", "\u00b2")}
+check("a start value that can't be numbered on from, or can't go in a file name, is refused with nothing changed",
+      all(code == 1 and got is None and s in err for s, (code, got, err) in _lb_bad.items()) and sorted(os.listdir(_lbdir)) == _lb_before,
+      str(_lb_bad))
+_lb_dlg = _labels.LabelFilesDialog(w, [_lb_f, _lb_g])
+_lb_dlg.in_place.setChecked(True); _lb_dlg.fields.designation.setText("3/4"); _lb_said = _lb_dlg.problem()
+_lb_dlg.fields.designation.setText("P-1")
+check("…and by the dialog too", "3/4" in (_lb_said or "") and _lb_dlg.problem() is None, str(_lb_said))
+_lb_dlg.deleteLater()
+_lb_bad = [label_cli("apply", _lb_f, "--start", "1", "--folder", _lb_g, "--dry-run"),
+           label_cli("apply", _lb_f, "--start", "1", "--folder", os.path.join(_lb_g, "Sub"), "--dry-run"),
+           label_cli("apply", _lb_f, "--start", "1", "--folder", "")]
+check("a folder that is really a file is refused in a dry run as well, and so is an empty folder name",
+      all(code == 1 and got is None for code, got, _ in _lb_bad) and "not a folder" in _lb_bad[0][2] and "--folder" in _lb_bad[2][2]
+      and sorted(os.listdir(_lbdir)) == _lb_before, str(_lb_bad))
+
+_lb_real = _labels.label_file
+def _lb_failing(src, dst, *a):
+    open(dst, "wb").write(b"half")
+    raise OSError("disk full")
+_labels.label_file = _lb_failing
+try:
+    _lb_res = label_cli("apply", _lb_f, "--start", "1", "--in-place")
+finally:
+    _labels.label_file = _lb_real
+check("a file that fails while it is being labelled leaves no temporary file behind",
+      _lb_res[0] == 1 and "disk full" in _lb_res[2] and sorted(os.listdir(_lbdir)) == _lb_before, str(sorted(os.listdir(_lbdir))))
+
+_lb_img = os.path.join(_lbdir, "photo.png")
+fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 60, 40), False).save(_lb_img)
+_lb_bytes = open(_lb_img, "rb").read()
+_lb_res = label_cli("apply", _lb_img, _lb_f, "--start", "1", "--in-place")
+check("labelling an image in place keeps the image beside the labelled PDF, while a PDF is replaced",
+      _lb_res[0] == 0 and open(_lb_img, "rb").read() == _lb_bytes and not os.path.exists(_lb_f)
+      and {"Exhibit 1 - photo.pdf", "Exhibit 2 - One.pdf"} <= set(os.listdir(_lbdir)), f"{_lb_res} {os.listdir(_lbdir)}")
+
+_lb_f = _lb_pdf("\u65e5\u672c.pdf")
+_lb_out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+with contextlib.redirect_stdout(_lb_out):
+    _lb_code = cli.main(["show", _lb_f])
+_lb_out.flush()
+check("the label command reports a file name outside the system's code page rather than failing on it",
+      _lb_code == 0 and json.loads(_lb_out.buffer.getvalue().decode("utf-8"))["files"][0]["file"] == _lb_f)
+if _lb_terms is None:
+    dialogs.settings().remove("terms/accepted")
+else:
+    dialogs.settings().setValue("terms/accepted", _lb_terms)
 
 # --- 0.6.3: labelling files in place puts everything back if a file can't be replaced --------------------------------
 _ldir = os.path.join(OUT, "labels-063"); shutil.rmtree(_ldir, ignore_errors=True); os.makedirs(_ldir)

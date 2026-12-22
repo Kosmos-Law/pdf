@@ -29,15 +29,17 @@ what it would do before it does it.
 
 APPLY_NOTES = """\
 The files are labelled in the order given, numbered on from --start: 3, 4, 5; A, B, C;
-12-A, 12-B. Each gets one label, on its first page. A file that already carries a label
-has that label changed where it is (number, caption, colour and size) rather than
-getting a second one, so to renumber a set, give the files in their new order and run
-this again.
+12-A, 12-B. Each gets one label, on its first page. A file whose first page already has
+a label has that label changed where it is (number, caption, colour and size) rather
+than getting a second one, so to renumber a set, give the files in their new order and
+run this again. Labels on later pages, as in a combined PDF, are left as they are, and
+listed in the result as "other_labels".
 
 One of --in-place or --folder is needed. --in-place replaces each file and, unless
---naming keep is given, renames it "Exhibit 3 - Contract.pdf"; --folder leaves the
-files as they are and writes labelled copies there. Either way, nothing is replaced
-unless every file was labelled without a problem.
+--naming keep is given, renames it "Exhibit 3 - Contract.pdf"; an image is kept, with
+the labelled PDF made of it beside it. --folder leaves the files as they are and writes
+labelled copies there. Either way, nothing is replaced unless every file was labelled
+without a problem.
 
 The label is --preset's caption, colour and size, or the built-in default (a yellow
 Standard label captioned "Exhibit"), with --caption, --color and --size changing any
@@ -195,9 +197,13 @@ def cmd_apply(args):
     if not 0 <= args.margin <= 144:
         raise Problem("--margin is in points, from 0 to 144.")
     in_place = args.in_place
+    if not in_place and not args.folder.strip():
+        raise Problem("--folder needs the name of a folder for the labelled copies.")
     folder = "" if in_place else os.path.abspath(args.folder)
     existing = {f: _labels_in(f) for f in files}          # also checks that each can be read
-    targets = labels.targets_for(files, params["designation"], args.naming, in_place, folder)
+    # The file's own label is the first on its first page, which is the one label_file changes.
+    own = {f: found[0]["designation"] for f, found in existing.items() if found and found[0]["page"] == 1}
+    targets = labels.targets_for(files, params["designation"], args.naming, in_place, folder, own)
     problem = labels.files_problem(files, targets, params["designation"], in_place, folder)
     if problem:
         raise Problem(problem)
@@ -206,8 +212,9 @@ def cmd_apply(args):
         if there:
             raise Problem("These labelled copies are already in that folder; pass --overwrite to replace them:\n"
                           + "\n".join(there))
-    plan = [{"source": f, "file": t, "designation": d, "relabelled": bool(existing[f]),
-             "previous_designations": [x["designation"] for x in existing[f]]}
+    plan = [{"source": f, "file": t, "designation": d, "relabelled": f in own,
+             "previous_designations": [own[f]] if f in own else [],
+             "other_labels": [{"page": x["page"], "designation": x["designation"]} for x in existing[f][f in own:]]}
             for (f, d), t in zip(labels.designations(files, params["designation"]), targets)]
     result = {"dry_run": bool(args.dry_run), "in_place": in_place,
               "label": {k: params[k] for k in ("caption", "color", "width", "height")},
@@ -242,7 +249,7 @@ def build_parser():
     p.add_argument("files", nargs="+", metavar="FILE", help="PDFs or images, in exhibit order")
     p.add_argument("--start", required=True, metavar="N", help="the first file's number or letter: 1, A, 12-A")
     where = p.add_mutually_exclusive_group(required=True)
-    where.add_argument("--in-place", action="store_true", help="label (and rename) the files themselves")
+    where.add_argument("--in-place", action="store_true", help="label (and rename) the files themselves; images are kept")
     where.add_argument("--folder", metavar="DIR", help="write labelled copies here instead (made if need be)")
     p.add_argument("--preset", metavar="NAME", help="a saved preset's caption, colour and size (see `options`)")
     p.add_argument("--caption", metavar="TEXT", help='the words across the top, e.g. "Plaintiff Exhibit"; "" for none')
@@ -260,6 +267,11 @@ def build_parser():
 
 
 def main(argv=None):
+    # Redirected on Windows, output is in the system's code page, and a file name with a character
+    # outside it would stop the report after the files had been labelled, which looks like a failure.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     args = build_parser().parse_args(sys.argv[1:] if argv is None else argv)
     if getattr(args, "margin", 0) is None:
         from .labels import DEFAULT_MARGIN
