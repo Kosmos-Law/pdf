@@ -126,16 +126,17 @@ class ThumbPane(QListWidget):
         self._centre_soon.start()
 
     def refresh(self, pages):
-        for i in pages:
-            if i < self.count():
-                self._queue.add(i)
+        # By key, not by place: a file can list one page twice, and both places then change.
+        keys = {self.pdoc.key(i) for i in pages if i < self.pdoc.page_count}
+        self._queue.update(i for i in range(min(self.count(), self.pdoc.page_count)) if self.pdoc.key(i) in keys)
         self._timer.start()
 
     def _render_some(self):
         """Draw some of the thumbnails still to do, those in view first. The helpers draw
         them where they can (see renderer), a few at a time so that scrolling the panel
         soon changes which come next. A page the helpers can't draw (it was edited, or
-        there are none) is drawn here, one each time round so the window stays responsive."""
+        there are none) is drawn here, one each time round so the window stays responsive;
+        but never one that stuck or crashed a helper (they answer with a stand-in for it)."""
         if self._stopped or self.pdoc.doc.is_closed:
             self._timer.stop()
             return
@@ -400,12 +401,17 @@ class ThumbPane(QListWidget):
             e.accept()
             return
         data = mime_pdf_bytes(mime)
-        if data:
-            self.pages_dropped.emit(data, at)
-        elif mime.hasUrls():
-            self.files_dropped.emit([u.toLocalFile() for u in mime.urls() if u.isLocalFile()], at)
-        e.setDropAction(Qt.CopyAction)
-        e.accept()
+        was = self.pdoc.page_count
+        try:
+            if data:
+                self.pages_dropped.emit(data, at)
+            elif mime.hasUrls():
+                self.files_dropped.emit([u.toLocalFile() for u in mime.urls() if u.isLocalFile()], at)
+        finally:
+            # Taken only if pages went in: what was dropped may not be a PDF, or be locked.
+            took = self.pdoc.page_count > was
+            e.setDropAction(Qt.CopyAction if took else Qt.IgnoreAction)
+            e.setAccepted(took)
 
     def paintEvent(self, e):
         super().paintEvent(e)

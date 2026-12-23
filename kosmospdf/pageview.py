@@ -51,10 +51,48 @@ def text_markup(annot_type):
                           fitz.PDF_ANNOT_SQUIGGLY)
 
 
-def highlight_rects(annot):
+def turn_matrix(page):
+    """Unrotated page coordinates (as text is found and annotations are added in) -> the page
+    as displayed. PyMuPDF's own page.rotation_matrix is the same thing except on a rotated page
+    with a UserUnit, which it leaves out."""
+    w, h = page.rect.width, page.rect.height
+    return {90: fitz.Matrix(0, 1, -1, 0, w, 0), 180: fitz.Matrix(-1, 0, 0, -1, w, h),
+            270: fitz.Matrix(0, -1, 1, 0, 0, h)}.get(page.rotation, fitz.Matrix(1, 0, 0, 1, 0, 0))
+
+
+def file_matrix(page):
+    """The file's own coordinates (an annotation's /Rect) -> the page as displayed: rotation,
+    crop, origin and UserUnit together (see labels.set_label_rect)."""
+    ctm = fitz.mupdf.FzMatrix()
+    fitz.mupdf.pdf_page_transform(page._pdf_page(), fitz.mupdf.FzRect(fitz.mupdf.FzRect.Fixed_UNIT), ctm)
+    return fitz.Matrix(ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f)
+
+
+def user_unit(page):
+    """How many points one unit of the file's own coordinates is: 1, but for a page with a
+    /UserUnit. Font sizes in the file are in those units too."""
+    m = file_matrix(page)
+    return abs(m.a * m.d - m.b * m.c) ** 0.5 or 1.0
+
+
+def unrotated(page, rect):
+    """A rectangle PyMuPDF gives for an annotation (its rect or vertices) in the coordinates
+    text has. PyMuPDF takes the page's rotation off those with its own matrix (see turn_matrix)."""
+    return fitz.Rect(rect) * page.rotation_matrix * ~turn_matrix(page)
+
+
+def highlight_rects(page, annot):
     """The marked areas of a highlight, one rectangle per line."""
     v = annot.vertices or []
-    return [fitz.Quad(v[k:k + 4]).rect for k in range(0, len(v) - 3, 4)] or [annot.rect]
+    return [unrotated(page, r) for r in [fitz.Quad(v[k:k + 4]).rect for k in range(0, len(v) - 3, 4)] or [annot.rect]]
+
+
+def file_numbers(doc, xref, key):
+    """The numbers in an array of a PDF object (/Rect, say), or [] if it has none such."""
+    kind, value = doc.xref_get_key(xref, key)
+    if kind == "xref":
+        value = doc.xref_object(int(value.split()[0]))
+    return [float(v) for v in re.findall(r"-?\d*\.?\d+", value)] if value.strip().startswith("[") and " R" not in value else []
 
 
 def _helv():
@@ -207,7 +245,7 @@ class TypewriterEditor(QTextEdit):
     """
     BASELINE, LEADING = 0.8, 1.2   # ems; measured from MuPDF's FreeText rendering
 
-    def __init__(self, canvas, page, vis_pt, anchor, font_px, text="", on_commit=None):
+    def __init__(self, canvas, page, vis_pt, anchor, font_px, text="", on_commit=None, accent="#3a7bd5"):
         super().__init__(canvas)
         self.page_index, self.vis_pt, self.anchor, self.on_commit = page, vis_pt, anchor, on_commit
         self._done = False
@@ -215,7 +253,7 @@ class TypewriterEditor(QTextEdit):
         self.setAcceptRichText(False)
         # Black, as the saved note will be, whatever the theme: in a dark theme (Windows
         # dark mode, say) the text and caret would otherwise be near-white on the pale yellow.
-        self.setStyleSheet("QTextEdit{background:rgba(255,255,225,215);border:1px dashed #3a7bd5;color:#000000;"
+        self.setStyleSheet("QTextEdit{background:rgba(255,255,225,215);border:1px dashed " + accent + ";color:#000000;"
                            "selection-background-color:#3a7bd5;selection-color:#ffffff;}")
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -232,16 +270,34 @@ class TypewriterEditor(QTextEdit):
         f.setPointSizeF(max(3.0, font_px * 72 / self.logicalDpiY()))   # fractional, unlike pixel sizes
         self.setFont(f)
         self.document().setDefaultFont(f)
+        typed = self.document().isUndoAvailable()
         self._apply_leading()
+        if not typed:
+            self.document().clearUndoRedoStacks()      # nothing typed yet, so nothing to undo
         self._fit()
 
     def _apply_leading(self):
+        """Give each line the note's spacing. Only lines that lack it are touched, as part of
+        the edit that brought them: a step of its own would be all that Ctrl+Z undid, and
+        would be made again at once; and any change here would end the chance to redo."""
+        want, fixed = self.LEADING * self.font_px, QTextBlockFormat.LineHeightTypes.FixedHeight.value
+        wrong, block = [], self.document().begin()
+        while block.isValid():
+            f = block.blockFormat()
+            if f.lineHeightType() != fixed or abs(f.lineHeight() - want) > 0.001:
+                wrong.append(block.position())
+            block = block.next()
+        if not wrong:
+            return
         self._formatting = True
         fmt = QTextBlockFormat()
-        fmt.setLineHeight(self.LEADING * self.font_px, QTextBlockFormat.LineHeightTypes.FixedHeight.value)
+        fmt.setLineHeight(want, fixed)
         cur = QTextCursor(self.document())
-        cur.select(QTextCursor.Document)
-        cur.mergeBlockFormat(fmt)
+        cur.joinPreviousEditBlock()
+        for at in wrong:
+            cur.setPosition(at)
+            cur.mergeBlockFormat(fmt)
+        cur.endEditBlock()
         self._formatting = False
 
     def _text_changed(self):
@@ -310,10 +366,13 @@ class TypewriterEditor(QTextEdit):
             return
         self._done = True
         text = self.toPlainText().rstrip("\n")
-        cb = self.on_commit
+        if self.on_commit:
+            try:
+                self.on_commit(self, text)
+            except Exception:
+                self._done = False        # it couldn't be put on the page: stay open, so nothing typed is lost
+                raise
         self.close_controls()
-        if cb:
-            cb(self, text)
 
     def close_controls(self):
         """Hide and dispose of the editor and the controls attached to it."""
@@ -574,8 +633,16 @@ class PageView(QScrollArea):
         self.viewport().setAutoFillBackground(True)
         self.canvas.update()
 
+    def _cancel_drag(self):
+        """Forget a drag in progress (but not a pan, which changes nothing): what was being
+        dragged, or the page it was on, may be gone before the button is let go."""
+        if self._press and self._press[0] != "pan":
+            self._press = None
+        self._rubber = self._move_offset = None
+
     # --- layout -------------------------------------------------------------
     def _structure_changed(self):
+        self._cancel_drag()
         self.sel = self.sel_annot = None
         self.hover_marks(None)
         self.find_hits = []
@@ -598,16 +665,29 @@ class PageView(QScrollArea):
         r = self.pdoc.doc[i].rect
         return r.width, r.height
 
-    def compute_fit_zoom(self):
+    def compute_fit_zoom(self, sizes=None):
+        """The zoom for the fit in use. It is worked out from the room there is without scroll
+        bars, less the bars that zoom turns out to need, and not from whether they show now:
+        near the height of the window, showing the bar would shrink the page until the bar
+        wasn't needed, and hiding it enlarge the page until it was, without end."""
         if not self.pdoc.page_count or not self.fit:
             return self.zoom
-        sizes = [self.page_size(i) for i in range(min(self.pdoc.page_count, 50))]
-        avail_w = self.viewport().width() - 2 * MARGIN
-        z = avail_w / max(w for w, _ in sizes)
-        if self.fit == "page":
-            w, h = self.page_size(min(self._current, self.pdoc.page_count - 1))
-            z = min(avail_w / w, (self.viewport().height() - 2 * MARGIN) / h)
-        return max(0.05, z)
+        if sizes is None:
+            sizes = [self.page_size(i) for i in range(self.pdoc.page_count)]
+        room = self.maximumViewportSize()
+        w, h = (max(w for w, _ in sizes[:50]), None) if self.fit == "width" else sizes[min(self._current, len(sizes) - 1)]
+        widest = max(w for w, _ in sizes)
+        down = across = False             # the bars needed; once one is, it stays counted, so this ends
+        while True:
+            z = (room.width() - down * self.verticalScrollBar().sizeHint().width() - 2 * MARGIN) / w
+            if h:
+                z = min(z, (room.height() - across * self.horizontalScrollBar().sizeHint().height() - 2 * MARGIN) / h)
+            z = max(0.05, z)
+            needs = (down or MARGIN + sum(round(ph * z) + MARGIN for _, ph in sizes) > room.height(),
+                     across or int(widest * z) + 2 * MARGIN > room.width())
+            if needs == (down, across):
+                return z
+            down, across = needs
 
     def relayout(self, keep_page=None):
         if self.pdoc.doc.is_closed:       # the tab has been closed and is waiting to be deleted
@@ -616,9 +696,9 @@ class PageView(QScrollArea):
         self._ghost = None                # so does the ghost label, on the next mouse move
         keep = self._current if keep_page is None else keep_page
         frac = self._scroll_fraction()
-        if self.fit:
-            self.zoom = self.compute_fit_zoom()
         sizes = self._sizes = [self.page_size(i) for i in range(self.pdoc.page_count)]
+        if self.fit:
+            self.zoom = self.compute_fit_zoom(sizes)
         maxw = max((w for w, _ in sizes), default=0) * self.zoom
         self._pages_width = int(maxw) + 2 * MARGIN
         width = max(self.viewport().width(), self._pages_width)
@@ -767,7 +847,7 @@ class PageView(QScrollArea):
         """Canvas position -> unrotated PDF point on page i."""
         r = self.page_rects[i]
         vis = fitz.Point((pos.x() - r.left()) / self.zoom, (pos.y() - r.top()) / self.zoom)
-        return vis * self.pdoc.doc[i].derotation_matrix
+        return vis * ~turn_matrix(self.pdoc.doc[i])
 
     def to_vis(self, i, pos):
         r = self.page_rects[i]
@@ -775,7 +855,7 @@ class PageView(QScrollArea):
 
     def to_canvas(self, i, rect):
         """Unrotated PDF rect on page i -> QRectF in canvas coords."""
-        vr = fitz.Rect(rect) * self.pdoc.doc[i].rotation_matrix
+        vr = fitz.Rect(rect) * turn_matrix(self.pdoc.doc[i])
         r = self.page_rects[i]
         return QRectF(r.left() + vr.x0 * self.zoom, r.top() + vr.y0 * self.zoom,
                       vr.width * self.zoom, vr.height * self.zoom)
@@ -783,6 +863,8 @@ class PageView(QScrollArea):
     def chars(self, i):
         k = self.pdoc.key(i)
         if k not in self._chars:
+            if renderer.service().given_up(self.pdoc, k):       # a page MuPDF never finishes: reading its text
+                return []                                       # here would hang the window as drawing it would
             self._chars[k] = page_chars(self.pdoc.doc[i])
         return self._chars[k]
 
@@ -913,7 +995,7 @@ class PageView(QScrollArea):
         p.setPen(Qt.NoPen)
         p.setBrush(REDACT_WASH)
         for a in page.annots(types=[fitz.PDF_ANNOT_REDACT]):
-            p.drawRect(self.to_canvas(i, a.rect))
+            p.drawRect(self.to_canvas(i, unrotated(page, a.rect)))
         if self.sel and self.sel[0] == i:
             p.setPen(Qt.NoPen)
             p.setBrush(self.colors.accent_alpha(80))
@@ -929,7 +1011,7 @@ class PageView(QScrollArea):
         if self.sel_annot and self.sel_annot[0] == i:
             annot = annot_of(page, self.sel_annot[1])
             if annot:
-                rect = self.to_canvas(i, annot.rect)
+                rect = self.to_canvas(i, unrotated(page, annot.rect))
                 if self._move_offset is not None:
                     rect.translate(self._move_offset)
                 p.setPen(QPen(QColor("#3a7bd5"), 1.5, Qt.DashLine))
@@ -945,7 +1027,7 @@ class PageView(QScrollArea):
         hit = None
         page = self.pdoc.doc[i]           # its annotations are valid only while it lives
         for a in page.annots(types=[fitz.PDF_ANNOT_REDACT]):
-            r = self.to_canvas(i, a.rect)
+            r = self.to_canvas(i, unrotated(page, a.rect))
             reach = r.united(QRectF(r.right(), r.top(), ShoulderButton.SIZE + 4, ShoulderButton.SIZE))
             if reach.contains(QPointF(pos)):
                 hit = (i, a.xref, r)              # last one wins: topmost
@@ -961,7 +1043,7 @@ class PageView(QScrollArea):
         for a in page.annots(types=[fitz.PDF_ANNOT_STAMP]):
             if not labels.is_label(a):
                 continue
-            r = self.to_canvas(i, a.rect)
+            r = self.to_canvas(i, unrotated(page, a.rect))
             reach = r.united(QRectF(r.right(), r.top(), ShoulderButton.SIZE + 4, ShoulderButton.SIZE))
             if reach.contains(QPointF(pos)):
                 hit = (i, a.xref, r)
@@ -1023,7 +1105,7 @@ class PageView(QScrollArea):
         page = self._hit_page = self.pdoc.doc[i]
         hit = None
         for a in page.annots():
-            if not text_markup(a.type[0]) and (a.rect + (-2, -2, 2, 2)).contains(pt):
+            if not text_markup(a.type[0]) and (unrotated(page, a.rect) + (-2, -2, 2, 2)).contains(pt):
                 hit = a  # last one wins: topmost
         return hit
 
@@ -1032,6 +1114,7 @@ class PageView(QScrollArea):
         if self.editor is not None:
             self.editor.commit()     # clicking the page finishes the note being typed
         self.canvas.setFocus()
+        self._rubber = self._move_offset = None      # left by a drag whose release never came (a menu opened, say)
         if e.button() != Qt.LeftButton:
             return
         if self.panning():
@@ -1096,6 +1179,9 @@ class PageView(QScrollArea):
     def mouse_move(self, e):
         pos = e.position().toPoint()
         if not self._press or not (e.buttons() & Qt.LeftButton):
+            if self._press or self._rubber:       # let go where the page didn't see it: the drag is off
+                self._press = self._rubber = self._move_offset = None
+                self.canvas.update()
             self._update_cursor(pos)
             if self.mode == "label":
                 self.move_ghost(pos)
@@ -1143,7 +1229,7 @@ class PageView(QScrollArea):
                 pr = self.page_rects[i]
                 vis = fitz.Rect((rect.left() - pr.left()) / self.zoom, (rect.top() - pr.top()) / self.zoom,
                                 (rect.right() - pr.left()) / self.zoom, (rect.bottom() - pr.top()) / self.zoom)
-                pdf_rect = vis * self.pdoc.doc[i].derotation_matrix
+                pdf_rect = vis * ~turn_matrix(self.pdoc.doc[i])
                 if kind == "rect":
                     self.add_redaction(i, [pdf_rect])
                 elif self.hl_color is None:
@@ -1184,6 +1270,9 @@ class PageView(QScrollArea):
                 self.canvas.update()
 
     def mouse_double(self, e):
+        if self.editor is not None:
+            self.editor.setFocus()                # the first click opened this note: go on typing in it
+            return
         pos = e.position().toPoint()
         i = self.page_at(pos)
         if i is None or self.panning():
@@ -1263,6 +1352,7 @@ class PageView(QScrollArea):
         return False
 
     def clear_selection(self):
+        self._cancel_drag()
         self.sel = self.sel_annot = None
         self.canvas.update()
 
@@ -1371,17 +1461,28 @@ class PageView(QScrollArea):
         """xrefs of highlight annotations on page i whose marked areas touch any of rects."""
         page = self._hit_page = self.pdoc.doc[i]
         hits = []
-        def touches(q, r):
+        def touches(q, r, sideways):
             # A line's rect is as tall as the font's box, which reaches into the lines above
             # and below: sharing that sliver is not touching. (A click is a point: inside or not.)
+            # On text running up or down the page, the lines are side by side instead.
             if r.width < 1 and r.height < 1:
                 return q.contains(r.tl)
             both = fitz.Rect(q) & fitz.Rect(r)
-            return not both.is_empty and both.height > 0.5 * min(q.height, r.height)
+            return not both.is_empty and (both.width > 0.5 * min(q.width, r.width) if sideways
+                                          else both.height > 0.5 * min(q.height, r.height))
+        rects = [(r, self._sideways(i, r)) for r in rects]
         for a in page.annots(types=[fitz.PDF_ANNOT_HIGHLIGHT]):
-            if any(touches(q, r) for q in highlight_rects(a) for r in rects):
+            if any(touches(q, r, side) for q in highlight_rects(page, a) for r, side in rects):
                 hits.append(a.xref)
         return hits
+
+    def _sideways(self, i, rect):
+        """Whether the text at the middle of rect on page i runs up or down the page."""
+        chars, mid = self.chars(i), (fitz.Rect(rect).tl + fitz.Rect(rect).br) / 2
+        line = next((line for r, _, line in chars if r.contains(mid)), None)
+        boxes = [r for r, _, n in chars if n == line and not r.is_empty] if line is not None else []
+        return len(boxes) > 1 and (max(r.y1 for r in boxes) - min(r.y0 for r in boxes)
+                                   > max(r.x1 for r in boxes) - min(r.x0 for r in boxes))
 
     def highlights_within(self, i, rects):
         """xrefs of highlights on page i lying wholly inside rects. Highlighting the same
@@ -1389,7 +1490,7 @@ class PageView(QScrollArea):
         page = self._hit_page = self.pdoc.doc[i]
         grown = [fitz.Rect(r) + (-2, -2, 2, 2) for r in rects]
         return [a.xref for a in page.annots(types=[fitz.PDF_ANNOT_HIGHLIGHT])
-                if all(any(g.contains(q) for g in grown) for q in highlight_rects(a))]
+                if all(any(g.contains(q) for g in grown) for q in highlight_rects(page, a))]
 
     def erase_highlights(self, i, rects):
         xrefs = self.highlights_touching(i, rects)
@@ -1450,6 +1551,7 @@ class PageView(QScrollArea):
         if not self.sel_annot:
             return
         i, xref = self.sel_annot
+        self._cancel_drag()
         self.sel_annot = None
         self.pdoc.checkpoint()
         page = self.pdoc.doc[i]
@@ -1459,6 +1561,8 @@ class PageView(QScrollArea):
         self.pdoc.edited([i])
 
     def move_annot(self, i, offset):
+        if self.sel_annot is None:
+            return
         _, xref = self.sel_annot
         self.pdoc.checkpoint()
         page = self.pdoc.doc[i]
@@ -1472,15 +1576,18 @@ class PageView(QScrollArea):
         if labels.is_label(annot):
             # Moved without the annotation API, which would redraw it (see labels).
             labels.set_label_rect(page, xref, kept)
-        elif annot.type[0] == fitz.PDF_ANNOT_SQUARE and len(re.findall(r"-?\d*\.?\d+", self.pdoc.doc.xref_get_key(xref, "Rect")[1])) == 4:
+        elif annot.type[0] in (fitz.PDF_ANNOT_SQUARE, fitz.PDF_ANNOT_FREE_TEXT) and len(file_numbers(self.pdoc.doc, xref, "Rect")) == 4:
             # Its /Rect alone is shifted, and its drawing goes with it. The annotation API
-            # would draw it afresh, and a bordered box from another program then grows by
-            # the width of its border at every move.
+            # would draw it afresh: a bordered box from another program then grows by the
+            # width of its border at every move, and another program's note loses its look.
             shift = fitz.Point(kept.x0 - (vis.x0 - offset.x() / self.zoom), kept.y0 - (vis.y0 - offset.y() / self.zoom))
-            by = shift * fitz.Matrix(page.derotation_matrix.a, page.derotation_matrix.b,
-                                     page.derotation_matrix.c, page.derotation_matrix.d, 0, 0)
-            x0, y0, x1, y1 = (float(v) for v in re.findall(r"-?\d*\.?\d+", self.pdoc.doc.xref_get_key(xref, "Rect")[1]))
-            self.pdoc.doc.xref_set_key(xref, "Rect", f"[{x0 + by.x:g} {y0 - by.y:g} {x1 + by.x:g} {y1 - by.y:g}]")
+            back = ~file_matrix(page)
+            by = shift * fitz.Matrix(back.a, back.b, back.c, back.d, 0, 0)
+            for key in ("Rect", "CL"):            # /CL: the line from a callout to what it points at (/RD is relative)
+                v = file_numbers(self.pdoc.doc, xref, key)
+                if v:
+                    self.pdoc.doc.xref_set_key(xref, key, "[" + " ".join(
+                        f"{n + (by.y if k % 2 else by.x):g}" for k, n in enumerate(v)) + "]")
         else:
             annot.set_rect(kept * page.derotation_matrix)
             if annot.type[0] == fitz.PDF_ANNOT_REDACT:
@@ -1564,13 +1671,11 @@ class PageView(QScrollArea):
         r = self.page_rects[i]
         anchor = QPointF(r.left() + vis_pt.x * self.zoom, r.top() + vis_pt.y * self.zoom)
         ed = self.editor = TypewriterEditor(self.canvas, i, vis_pt, anchor, fs * self.zoom, text,
-                                            self._commit_typewriter)
+                                            self._commit_typewriter, self.colors.accent.name())
         ed.font_size = fs
         ed.replace_xref, ed.restore_flags = replace_xref, restore_flags
         ed.original = (text, fs, (vis_pt.x, vis_pt.y))
         ed.page_rect, ed.zoom = QRectF(r), self.zoom
-        accent = self.colors.accent.name()
-        ed.setStyleSheet(f"QTextEdit{{background:rgba(255,255,225,215);border:1px dashed {accent};}}")
         ed.handle = DragHandle(ed, self.colors.accent)
         ed.remove_button = NoteMenuButton(ed, self.colors.accent, self.remove_note)
         ed.attachments = [ed.handle, ed.remove_button]
@@ -1585,8 +1690,16 @@ class PageView(QScrollArea):
 
     def edit_freetext(self, i, annot):
         page = self.pdoc.doc[i]
+        if self.editor is not None:       # finished first: it may be this very note, hidden while it is typed in
+            xref = annot.xref
+            self.editor.commit()
+            page = self.pdoc.doc[i]
+            annot = annot_of(page, xref)
+            if annot is None:
+                return
         vis = annot.rect * page.rotation_matrix
-        fs = parse_da_fontsize(self.pdoc.doc, annot, self.font_size)
+        unit = user_unit(page)
+        fs = parse_da_fontsize(self.pdoc.doc, annot, self.font_size / unit) * unit
         # Hide the note while it is being edited, so it doesn't show through the editor.
         flags = annot.flags
         annot.set_flags(flags | fitz.PDF_ANNOT_IS_HIDDEN)
@@ -1638,6 +1751,18 @@ class PageView(QScrollArea):
     def _commit_typewriter(self, ed, text):
         if self.editor is ed:
             self.editor = None
+        try:
+            self._put_note(ed, text)
+        except Exception:                 # the note stays open (see TypewriterEditor.commit), over the one it replaces
+            if self.editor is None:
+                self.editor = ed
+            page = self.pdoc.doc[ed.page_index]
+            old = annot_of(page, ed.replace_xref) if ed.replace_xref is not None else None
+            if old:
+                old.set_flags(ed.restore_flags | fitz.PDF_ANNOT_IS_HIDDEN)
+            raise
+
+    def _put_note(self, ed, text):
         i, fs = ed.page_index, ed.font_size
         if i >= self.pdoc.page_count:
             return
@@ -1674,7 +1799,7 @@ class PageView(QScrollArea):
             w = max(_helv().text_length(l, fs) for l in lines) + fs
             h = len(lines) * fs * 1.25 + fs * 0.5
             vis = fitz.Rect(ed.vis_pt.x, ed.vis_pt.y, ed.vis_pt.x + w, ed.vis_pt.y + h)
-            page.add_freetext_annot(vis * page.derotation_matrix, text, fontsize=fs, fontname="helv",
+            page.add_freetext_annot(vis * ~turn_matrix(page), text, fontsize=fs / user_unit(page), fontname="helv",
                                     text_color=(0, 0, 0), rotate=page.rotation)
         self.pdoc.edited([i])
         if self.editor is None:
@@ -1689,22 +1814,36 @@ class PageView(QScrollArea):
         was, was_fs, was_at = ed.original
         da = doc.xref_get_key(annot.xref, "DA")[1].strip("()").split()
         vis = annot.rect * page.rotation_matrix
+        # A page turned since the note was made has turned the note with it: its lines then run
+        # down, up or backwards on the page as displayed, and the next line is not below but beside.
+        kind, value = doc.xref_get_key(annot.xref, "Rotate")
+        turned = (page.rotation - (int(float(value)) if kind in ("int", "float") else 0)) % 360
+        along, deep = (vis.height, vis.width) if turned in (90, 270) else (vis.width, vis.height)
         plain = ("/Helv" in da and da[:4] == ["0", "0", "0", "rg"] and doc.xref_get_key(annot.xref, "C")[0] == "null"
-                 and vis.width >= max(_helv().text_length(l, was_fs) for l in was.split("\n")) - 1)
-        if plain:
+                 and along >= max(_helv().text_length(l, was_fs) for l in was.split("\n")) - 1)
+        if plain and not turned:
             return False
         fs = ed.font_size
-        # (Measured in Helvetica, with a little over: its own font may run wider.)
-        room = max(vis.width - 4, fs)
-        rows = sum(max(1, math.ceil(_helv().text_length(l, fs) * 1.1 / room)) for l in text.split("\n"))
+        if plain:                         # its text doesn't wrap: the box is as long as the longest line, as when made
+            along = max(along, max(_helv().text_length(l, fs) for l in text.split("\n")) + fs)
+            rows = text.count("\n") + 1
+        else:
+            # (Measured in Helvetica, with a little over: its own font may run wider.)
+            room = max(along - 4, fs)
+            rows = sum(max(1, math.ceil(_helv().text_length(l, fs) * 1.1 / room)) for l in text.split("\n"))
+        deep = max(deep, rows * fs * 1.25 + fs * 0.5)
         dx, dy = ed.vis_pt.x - was_at[0], ed.vis_pt.y - was_at[1]
-        vis = fitz.Rect(vis.x0 + dx, vis.y0 + dy, vis.x1 + dx, max(vis.y1, vis.y0 + rows * fs * 1.25 + fs * 0.5) + dy)
+        w, h = (deep, along) if turned in (90, 270) else (along, deep)
+        # The corner the text starts from stays where it is.
+        x0 = vis.x1 - w if turned in (90, 180) else vis.x0
+        y0 = vis.y1 - h if turned in (180, 270) else vis.y0
+        vis = fitz.Rect(x0 + dx, y0 + dy, x0 + w + dx, y0 + h + dy)
         try:
             annot.set_rect(vis * page.derotation_matrix)
             annot.set_info(content=text)
             doc.xref_set_key(annot.xref, "RC", "null")     # styled text from before would no longer match
             if fs != was_fs:
-                annot.update(fontsize=fs)
+                annot.update(fontsize=fs / user_unit(page))
             else:
                 annot.update()
         except Exception:
@@ -1753,7 +1892,7 @@ class PageView(QScrollArea):
         else:
             self.find_index = (self.find_index + step) % len(self.find_hits)
         i, rects = self.find_hits[self.find_index]
-        vr = rects[0] * self.pdoc.doc[i].rotation_matrix
+        vr = rects[0] * turn_matrix(self.pdoc.doc[i])
         self.go_to_page(i, vr.y0)
         # Sideways as well, when the page is wider than the window and the match is out of view.
         at, bar, room = self.to_canvas(i, rects[0]), self.horizontalScrollBar(), self.viewport().width()

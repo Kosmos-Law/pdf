@@ -131,7 +131,7 @@ def defer_import(name):
 
 class LaunchLock:
     """Held by a launch from when it finds no running copy until it is listening for later
-    launches itself. Without it, several launches at once (some PDFs opened together with
+    launches itself (before it asks about the terms of use). Without it, several launches at once (some PDFs opened together with
     the app not yet running) would each find no running copy and each become one, and the
     same file could then be open, and saved, in two of them."""
 
@@ -359,6 +359,19 @@ def files_in(args):
             and (not a.startswith("-") or os.path.isfile(a))]
 
 
+def qt_args(argv):
+    """The arguments Qt is given, for its own options (-platform, -style and so on). One holding
+    bytes that aren't valid UTF-8 (a file name from an old zip, say) would crash it, and can't be
+    an option of Qt's, so it is left out; the app itself takes its files from sys.argv."""
+    def plain(arg):
+        try:
+            arg.encode()
+        except UnicodeEncodeError:
+            return False
+        return True
+    return [a for a in argv if plain(a)]
+
+
 def main():
     # `kosmospdf label ...` labels exhibits from the command line, with no window (see cli).
     args = [a for a in sys.argv[1:] if a != "--dev"]
@@ -394,27 +407,39 @@ def main():
     from .window import MainWindow
 
     use_test_settings()
-    app = QApplication(sys.argv)
+    app = QApplication(qt_args(sys.argv))
     app.setApplicationName("Kosmos PDF (Dev)" if DEV else "Kosmos PDF")   # also ends each window's title
     app.setApplicationVersion(__version__)
     app.setDesktopFileName(FLATPAK_ID or ("kosmospdf-dev" if DEV else "kosmospdf"))   # the installed .desktop file
     app.setWindowIcon(app_icon())
     app.setStyle(LucideStyle(app.style().name()))
     follow_color_scheme(app)
-    # Nothing can be done with the program until its terms (no warranty) are accepted.
-    from .dialogs import TermsDialog, carry_over_settings, terms_accepted
-    carry_over_settings()
-    if not terms_accepted() and not TermsDialog().exec():
-        if lock:
-            lock.release()
-        return 0
+    # Listen for later launches before asking about the terms: the user may take minutes over
+    # those, and a launch that found nobody listening would in the end become a second copy.
+    # What arrives before there is a window waits for it.
+    win = None
+
+    def take(paths, token):
+        if win is None:
+            files.extend(paths)
+        else:
+            open_from_another_launch(paths, token)
+
+    app.instance_server = None
     if "--new-instance" not in sys.argv:
         try:
-            app.instance_server = InstanceServer(open_from_another_launch)   # lives as long as the app
+            app.instance_server = InstanceServer(take)      # lives as long as the app
         except OSError:             # the app runs all the same, without later launches joining it
             pass
     if lock:
         lock.release()
+    # Nothing can be done with the program until its terms (no warranty) are accepted.
+    from .dialogs import TermsDialog, carry_over_settings, terms_accepted
+    carry_over_settings()
+    if not terms_accepted() and not TermsDialog().exec():
+        if app.instance_server:
+            app.instance_server.close()     # what was handed over is dropped: these terms were declined
+        return 0
     win = MainWindow()
     win.show()
     win.open_when_shown(files)

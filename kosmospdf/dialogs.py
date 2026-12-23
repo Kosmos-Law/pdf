@@ -1,7 +1,9 @@
 """Dialogs: Bates numbering (one document, or several files), combine files, OCR, PDF/A, preferences."""
+import itertools
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -15,7 +17,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
                                QPushButton, QRadioButton, QSpinBox, QVBoxLayout, QWidget)
 
-from .core import PAGE_SIZES, is_image, load_any
+from .core import PAGE_SIZES, load_any
 from .theme import dialog_icon
 
 POSITIONS = ["Bottom right", "Bottom center", "Bottom left", "Top right", "Top center", "Top left"]
@@ -69,10 +71,62 @@ def plain(text):
     return unicodedata.normalize("NFC", text).translate(PLAIN)     # NFC: an accent typed apart joins its letter
 
 
+def page_transform(page):
+    """MuPDF's transform from the file's own coordinates to the page as displayed: rotation, crop,
+    origin and UserUnit together."""
+    ctm = fitz.mupdf.FzMatrix()
+    fitz.mupdf.pdf_page_transform(page._pdf_page(), fitz.mupdf.FzRect(fitz.mupdf.FzRect.Fixed_UNIT), ctm)
+    return fitz.Matrix(ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f)
+
+
+def separate_pages(doc):
+    """Make what is stamped on one page show on that page only. A file can list one page object
+    twice, or give several pages one shared list of contents: the first gets a page object of
+    its own for each time it is listed (the copy keeps everything the page has), the second a
+    list for each page."""
+    pdf, seen, copied = fitz.mupdf.pdf_document_from_fz_document(doc.this), set(), False
+    for pno in range(doc.page_count):
+        xref = doc.page_xref(pno)
+        if xref in seen:
+            # (By hand, as PyMuPDF's delete_page would take the bookmarks and links to the page with it.)
+            obj = fitz.mupdf.pdf_lookup_page_obj(pdf, pno)
+            fitz.mupdf.pdf_flatten_inheritable_page_items(obj)
+            new = doc.get_new_xref()
+            doc.update_object(new, doc.xref_object(xref))
+            fitz.mupdf.pdf_insert_page(pdf, pno, fitz.mupdf.pdf_new_indirect(pdf, new, 0))
+            fitz.mupdf.pdf_delete_page(pdf, pno + 1)
+            copied = True
+        seen.add(xref)
+    if copied:
+        doc._reset_page_refs()
+    for page in doc:
+        doc.xref_set_key(page.xref, "Contents", "[" + " ".join(f"{x} 0 R" for x in page.get_contents()) + "]")
+
+
+def bates_font(page):
+    """The name the Bates number's font (Helvetica) goes by on this page. PyMuPDF reuses a font the
+    page already has under the name asked for, and a file can have some other font there (Symbol
+    named "helv" would print the number in Greek letters), so a spelling of the name is chosen
+    that is free, or is the plain Helvetica PyMuPDF itself adds."""
+    taken = {f[4]: f[2:4] + f[5:6] for f in page.get_fonts()}
+    names = ["".join(c) for c in itertools.product(*((ch, ch.upper()) for ch in "helv"))]
+    return next((n for n in names if taken.get(n, BATES_FONT) == BATES_FONT), names[-1])
+
+
+BATES_FONT = ("Type1", "Helvetica", "WinAnsiEncoding")
+
+
 def stamp_bates(doc, start, prefix, digits, suffix, position, font_size, margin, background):
     """Stamp sequential Bates numbers into page content. Returns the next number."""
+    separate_pages(doc)
     n = start
     for page in doc:
+        # Everything here is worked out on the page as displayed. PyMuPDF draws in coordinates that
+        # leave out UserUnit (a page's own scale, for sheets too large to give in points), so that is
+        # divided out, of the font size as well: the number is the size asked for on any page.
+        t = page_transform(page)
+        unit = abs(complex(t.a, t.b)) or 1
+        to_page = fitz.Matrix(1 / unit, 1 / unit) * page.derotation_matrix
         text = plain(f"{prefix}{n:0{digits}d}{suffix}")
         width = fitz.get_text_length(text, "helv", font_size)
         W, H = page.rect.width, page.rect.height
@@ -81,9 +135,9 @@ def stamp_bates(doc, start, prefix, digits, suffix, position, font_size, margin,
         y = H - margin if vert == "Bottom" else margin + font_size * 0.8
         if background:
             box = fitz.Rect(x - 3, y - font_size * 0.85, x + width + 3, y + font_size * 0.3)
-            page.draw_rect(box * page.derotation_matrix, color=None, fill=(1, 1, 1), overlay=True)
-        page.insert_text(fitz.Point(x, y) * page.derotation_matrix, text, fontsize=font_size,
-                         fontname="helv", color=(0, 0, 0), rotate=page.rotation)
+            page.draw_rect(box * to_page, color=None, fill=(1, 1, 1), overlay=True)
+        page.insert_text(fitz.Point(x, y) * to_page, text, fontsize=font_size / unit,
+                         fontname=bates_font(page), color=(0, 0, 0), rotate=page.rotation)
         n += 1
     return n
 
@@ -332,13 +386,7 @@ NAMINGS = {      # how numbered copies are named: (menu text, name for a file an
 def page_count(path):
     """Pages in a PDF or an image file (as many as it will make), or None if the file can't be read."""
     try:
-        if is_image(path):
-            try:
-                with fitz.open(path) as doc:      # a TIFF can hold several pages, and each becomes one
-                    return max(1, doc.page_count)
-            except Exception:
-                return 1
-        with fitz.open(path) as doc:
+        with load_any(path) as doc:       # as number_files will, so that what it can't read is known beforehand
             return None if doc.needs_pass else doc.page_count
     except Exception:
         return None
@@ -352,12 +400,29 @@ def bates_name(path, first_label, naming):
     return NAMINGS[naming][1](stem, first_label) + ".pdf"
 
 
+def folder_path(text):
+    """The folder typed, in full: ~ is the home folder, as it is everywhere else. "" if none was."""
+    return os.path.abspath(os.path.expanduser(text)) if text.strip() else ""
+
+
+def save_copy(doc, dst):
+    """Save a PDF that was stamped or labelled to dst. One that opens without a password but
+    restricts what may be done with it keeps its restrictions (as PdfDocument.save does, and for
+    the same reason gets a new owner's password: the old one isn't known)."""
+    if doc.metadata.get("encryption"):
+        doc.save(dst, garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="",
+                 owner_pw=secrets.token_urlsafe(24), permissions=doc.permissions)
+    else:
+        doc.save(dst, garbage=3, deflate=True)
+
+
 def number_files(files, folder, naming, start, fields):
     """Bates number copies of files, in order, into folder: each continues the numbering
     from the one before. The originals aren't changed. `fields` gives the Bates
     settings (BatesFields.values() and .fmt), and the existing files that may be replaced
     (.replaceable): any other file in the way stops it with an error. Returns
     [(new path, first, last)] and the next number."""
+    folder = folder_path(folder)
     os.makedirs(folder, exist_ok=True)
     done, n = [], start
     for f in files:
@@ -367,7 +432,7 @@ def number_files(files, folder, naming, start, fields):
         try:
             with load_any(f, "Letter") as doc:
                 n = stamp_bates(doc, n, **fields.values())
-                doc.save(tmp, garbage=3, deflate=True)
+                save_copy(doc, tmp)
             # Looked at now, not only when the dialog asked: a file may have more pages than it had
             # then, which moves the names of those after it, or another file may have been put there.
             if os.path.exists(dst) and os.path.realpath(dst) not in fields.replaceable:
@@ -465,7 +530,7 @@ class BatesFilesDialog(QDialog):
         return self.naming.currentData()
 
     def targets(self):
-        folder = self.folder.text()
+        folder = folder_path(self.folder.text())
         return [os.path.join(folder, bates_name(f, self.fields.fmt(a), self.naming_key()))
                 for f, a, _ in self.ranges()]
 
@@ -510,6 +575,7 @@ class BatesFilesDialog(QDialog):
                 return
         self.fields.replaceable = {os.path.realpath(t) for t in existing}
         settings().setValue("bates/naming", self.naming_key())
+        self.folder.setText(folder_path(self.folder.text()))      # in full, for what is said of it and Open Folder
         super().accept()
 
 

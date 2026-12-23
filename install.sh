@@ -69,8 +69,8 @@ step "Checking Python"
 if ! command -v python3 >/dev/null 2>&1; then
     say "Python 3 is needed:  sudo apt install python3 python3-venv"; exit 1
 fi
-if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))'; then
-    say "Python 3.10 or newer is needed (found $(python3 --version 2>&1))."; exit 1
+if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+    say "Python 3.11 or newer is needed (found $(python3 --version 2>&1))."; exit 1
 fi
 if ! python3 -c 'import venv, ensurepip' 2>/dev/null; then
     say "Python's venv module is needed:  sudo apt install python3-venv"; exit 1
@@ -102,7 +102,17 @@ else
 fi
 
 step "Setting up the Python environment in .venv"
-if ! "$here/.venv/bin/python" -c 'import sys' >/dev/null 2>&1; then
+# Made afresh unless it works: after an upgrade of the system's Python, the one in .venv is the
+# new version while its packages are still in the old one's folder (lib/python3.x), and a run cut
+# short can leave it without pip.
+venv_works() {
+    "$here/.venv/bin/python" -c '
+import os, sys, pip
+ours = os.path.join(sys.prefix, "lib", "python%d.%d" % sys.version_info[:2], "")
+sys.exit(sys.version_info < (3, 11) or not pip.__file__.startswith(ours))' \
+        && "$here/.venv/bin/python" -m pip --version
+}
+if ! venv_works >/dev/null 2>&1; then
     rm -rf "$here/.venv"
     python3 -m venv "$here/.venv"
 fi

@@ -9,7 +9,21 @@ import os
 import sys
 
 
+def end_with_app():
+    """Have the system end this process when the app dies, however abruptly (Linux). The
+    closed connection is noticed only between pages, and a page can take for ever."""
+    if sys.platform != "linux":
+        return
+    try:
+        import ctypes
+        import signal
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)         # 1: PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
 def main():
+    end_with_app()          # before connecting: if the app has gone already, that fails
     from multiprocessing.connection import Client
     address = os.environ.pop("KOSMOSPDF_RENDER_ADDRESS", None)
     key = os.environ.pop("KOSMOSPDF_RENDER_KEY", None)

@@ -26,7 +26,7 @@ written straight into the PDF objects, and a move edits the ``/Rect`` entry dire
 import json
 import os
 import re
-import secrets
+import shutil
 from collections import OrderedDict
 
 import pymupdf as fitz
@@ -38,8 +38,9 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QColorDialo
                                QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPushButton,
                                QRadioButton, QVBoxLayout, QWidget)
 
-from .core import claim_store, in_portal, load_any
-from .dialogs import FileList, PDFS_AND_IMAGES, POSITIONS, settings as app_settings
+from .core import claim_store, in_portal, is_signed, load_any
+from .dialogs import (FileList, PDFS_AND_IMAGES, POSITIONS, folder_path, page_transform, save_copy,
+                      settings as app_settings)
 
 # These two keep the app's former name (Kosmic PDF): they are saved inside every labelled
 # PDF, so changing them would leave the labels already out there uneditable.
@@ -58,6 +59,7 @@ SIZES = OrderedDict([("Small", (1.0, 0.625)), ("Standard", (1.25, 0.75)), ("Wide
 CAPTIONS = ["Exhibit", "Plaintiff Exhibit", "Defendant Exhibit", "Deposition Exhibit", "Joint Exhibit",
             "Petitioner Exhibit", "Respondent Exhibit", "State Exhibit", "Trial Exhibit"]
 DEFAULTS = {"caption": "Exhibit", "designation": "1", "color": COLORS["Yellow"], "width": 1.25, "height": 0.75}
+DESIGNATION_MAX = 24                # characters that can be typed as a number or letter
 PRESETS_KEY = "label/presets"      # the user's saved presets, as JSON: [{name, caption, color, width, height}]
 BORDER = 2.0                        # pt
 CORNER = 0.09                       # corner radius, as a share of the label's height
@@ -159,15 +161,12 @@ def appearance(params):
 
 def _write_appearance(doc, page, xref, params):
     """Give the label annotation its appearance stream, replacing any it has. The form's
-    Matrix turns it with the page's rotation, so it reads upright however the page is shown."""
+    Matrix turns it with the page's rotation, so it reads upright however the page is shown.
+    The stream is always a new one: another program may have saved two identical labels with
+    one stream between them, and rewriting that would change both."""
     w, h = label_size(params)
-    kind, value = doc.xref_get_key(xref, "AP/N")
-    if kind == "xref":
-        apx = int(value.split()[0])
-    else:
-        apx = doc.get_new_xref()
-        doc.xref_set_key(xref, "AP", f"<</N {apx} 0 R>>")
-    kind, value = doc.xref_get_key(apx, "Resources/Font/HeBo")
+    kind, value = doc.xref_get_key(xref, "AP/N/Resources/Font/HeBo")
+    apx = doc.get_new_xref()
     if kind == "xref":
         fx = int(value.split()[0])          # the font object from an earlier drawing of this label
     else:
@@ -177,6 +176,7 @@ def _write_appearance(doc, page, xref, params):
     doc.update_object(apx, f"<</Type/XObject/Subtype/Form/BBox[0 0 {w:g} {h:g}]"
                            f"/Matrix[{m.a:g} {m.b:g} {m.c:g} {m.d:g} 0 0]/Resources<</Font<</HeBo {fx} 0 R>>>>>>")
     doc.update_stream(apx, appearance(params))
+    doc.xref_set_key(xref, "AP", f"<</N {apx} 0 R>>")
     doc.xref_set_key(xref, "Name", "/" + LABEL_NAME)
     # (Contents is text for the reader's program, not for the font, so any character can go in it.)
     doc.xref_set_key(xref, "Contents", fitz.get_pdf_str(" ".join(s for s in (params["caption"].strip(),
@@ -192,9 +192,7 @@ def set_label_rect(page, xref, vis_rect):
     # /Rect is in the file's own coordinates, so this undoes MuPDF's transform from those to the page
     # as displayed: rotation, crop, origin and UserUnit together. (PyMuPDF's transformation_matrix is
     # the same thing only on an unrotated page; on a rotated one it leaves out the crop and the origin.)
-    ctm = fitz.mupdf.FzMatrix()
-    fitz.mupdf.pdf_page_transform(page._pdf_page(), fitz.mupdf.FzRect(fitz.mupdf.FzRect.Fixed_UNIT), ctm)
-    r = fitz.Rect(vis_rect) * ~fitz.Matrix(ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f)
+    r = fitz.Rect(vis_rect) * ~page_transform(page)
     doc.xref_set_key(xref, "Rect", f"[{r.x0:g} {r.y0:g} {r.x1:g} {r.y1:g}]")
 
 
@@ -325,13 +323,20 @@ def remember(settings, params, placed=True):
     settings.setValue("label/designation", next_designation(params["designation"]) if placed else params["designation"])
 
 
+def _whole_preset(p):
+    """Whether a saved preset has all it should: a damaged one must not keep the dialogs from opening."""
+    return (isinstance(p, dict) and all(isinstance(p.get(k), str) for k in ("name", "caption", "color"))
+            and bool(re.fullmatch(r"#[0-9a-fA-F]{6}", p["color"]))
+            and all(isinstance(p.get(k), (int, float)) and 0.25 <= p[k] <= 8 for k in ("width", "height")))
+
+
 def presets(settings):
     """The user's saved presets, in the order saved: [{name, caption, color, width, height}]."""
     try:
         saved = json.loads(settings.value(PRESETS_KEY, "[]"))
-        return [p for p in saved if isinstance(p, dict) and "name" in p]
-    except ValueError:
+    except (TypeError, ValueError):
         return []
+    return [p for p in saved if _whole_preset(p)] if isinstance(saved, list) else []
 
 
 def save_presets(settings, items):
@@ -366,8 +371,10 @@ class LabelFields(QWidget):
         self.caption = QComboBox(editable=True)
         self.caption.addItems(CAPTIONS)
         self.caption.setCurrentText(params["caption"])
-        self.designation = QLineEdit(params["designation"])
-        self.designation.setMaxLength(12)
+        # (The limit is on typing. A number that came with the label, or that the numbering has
+        # reached, is never cut short: "Smith Dep 100" would become a second "Smith Dep 10".)
+        self.designation = QLineEdit(maxLength=max(DESIGNATION_MAX, len(params["designation"])))
+        self.designation.setText(params["designation"])
         self.color = QComboBox()
         for name, hex_color in COLORS.items():
             self.color.addItem(self._swatch(hex_color), name, hex_color)
@@ -524,12 +531,20 @@ class LabelDialog(QDialog):
 # A file name's existing designation prefix, "Exhibit 3 - ", "Exhibit P-1 - " or "Exhibit 12A - ",
 # which is replaced when the file is labelled (so renumbering doesn't pile prefixes up). Without
 # the word Exhibit it could be anything ("Doe - ", "2024 - "), so it stays, unless it is the label
-# the file carries (see exhibit_name). So do a word ("Exhibit List - ") and a date.
-NAME_PREFIX = re.compile(r"^Exhibit\s+(?!\d+([-._])\d+\1\d+\s)(?:[A-Z]{1,3}(?:[-.][A-Z]{1,3})*|(?=\S*\d)\S{1,12})\s+-\s+",
-                         re.IGNORECASE)
+# the file carries (see exhibit_name). So do a word ("Exhibit List - ", "Exhibit Map - ") and a date.
+# A number may also run straight into the file's own name: "Exhibit 3_Contract", "Exhibit 12-Lease",
+# "Exhibit 3.Deed" (but not "Exhibit 3-Day Notice", nor letters alone: "Exhibit X-ray").
+# What isn't plainly a designation stays: a name too long is better than one that has lost a part.
+_NUMBER = r"\d{1,5}(?:[A-Z]{1,2}|[a-z])?"                   # 3, 12A, 12a
+_NUMBERED = (rf"\#?(?:(?:[A-Z]{{1,3}}|[a-z])[-.]?)?{_NUMBER}"  # and P-1, PX12
+             rf"(?:[-.](?:{_NUMBER}|[A-Z]{{1,2}}|[a-z]))*(?:\([A-Za-z0-9]{{1,3}}\))*")    # and 1.2, 12-A, 3(b)
+_LETTERS = r"[A-Z]{1,2}(?:[-.][A-Z]{1,2})*"                 # A, AA, A-B: capitals, and no more than two
+_EXHIBIT = r"^(?i:Exhibit)\s+(?!\d+([-._])\d+\1\d)"        # and not a date after it
+NAME_PREFIX = re.compile(rf"{_EXHIBIT}(?:(?:{_NUMBERED}|{_LETTERS})(?:\s+-\s+|_(?=[^\W_]))"
+                         rf"|{_NUMBERED}[-.](?!(?i:day|week|month|year|hour)s?\b)(?=[^\W\d_]{{2}}))")
 # A name that is a designation and nothing more, "Exhibit 3" or "Exhibit A": it has no name
 # of its own to keep. (One or two capitals only: "Exhibit Map" is a name.)
-NAME_ONLY = re.compile(r"^(?i:Exhibit)\s+(?!\d+([-._])\d+\1\d+$)(?:[A-Z]{1,2}|(?=\S*\d)\S{1,12})$")
+NAME_ONLY = re.compile(rf"{_EXHIBIT}(?:{_NUMBERED}|{_LETTERS})$")
 NAMINGS = OrderedDict([("exhibit", "Exhibit 3 - name.pdf"), ("keep", "Keep the file names")])
 DEFAULT_MARGIN = 18.0    # pt from the page's edge to the label
 
@@ -595,20 +610,35 @@ def label_file(src, dst, params, position, margin):
             update_label(page, own, params)
         else:
             add_label(page, corner_rect(page, params, position, margin), params)
-    if doc.metadata.get("encryption"):
-        # A file that opens without a password but restricts what may be done with it keeps
-        # its restrictions (as PdfDocument.save does, and for the same reason gets a new
-        # owner's password: the old one isn't known).
-        doc.save(dst, garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="",
-                 owner_pw=secrets.token_urlsafe(24), permissions=doc.permissions)
-    else:
-        doc.save(dst, garbage=3, deflate=True)
+    save_copy(doc, dst)
     doc.close()
     return had
 
 
 def _ext(path):
     return os.path.splitext(path)[1].lower()
+
+
+def replaced(files, targets):
+    """The files that labelling in place replaces: the PDFs, an image being kept (see label_files)."""
+    return [f for f, t in zip(files, targets) if _ext(f) == _ext(t)]
+
+
+def signed_files(files):
+    """Those that are digitally signed: labelling one rewrites it, and its signature is no longer valid."""
+    out = []
+    for f in files:
+        try:
+            with load_any(f) as doc:
+                if is_signed(doc):
+                    out.append(f)
+        except Exception:           # it can't be read, which the labelling itself will say
+            pass
+    return out
+
+
+def read_only_files(files):
+    return [f for f in files if os.path.exists(f) and not os.access(f, os.W_OK)]
 
 
 def label_files(files, targets, params, position, margin, in_place=False, progress=None):
@@ -631,6 +661,11 @@ def label_files(files, targets, params, position, margin, in_place=False, progre
             tmp = dst + ".kosmospdf-tmp"
             temps.append(tmp)                 # before it is written, so that a half-written one is cleared away too
             had = label_file(src, tmp, dict(params, designation=designation), position, margin)
+            if in_place:
+                try:
+                    shutil.copymode(src, tmp)     # a file only its owner could read stays so
+                except OSError:                   # (a disk that doesn't keep permissions)
+                    pass
             done.append((dst, designation, had))
             designation = next_designation(designation)
     except Exception:
@@ -639,15 +674,15 @@ def label_files(files, targets, params, position, margin, in_place=False, progre
                 os.remove(tmp)
         raise
     # Now the replacing, which can still fail (a file open in another program, on Windows).
-    # In place, each original is first moved aside, and deleted only once every labelled
-    # file is in its place; if anything fails, what was moved is moved back.
+    # Each original (in place), and each earlier copy that is to be replaced, is first moved
+    # aside, and deleted only once every labelled file is in its place; if anything fails,
+    # what was moved is moved back.
     aside, placed = [], []
     try:
-        if in_place:
-            for src in dict.fromkeys(os.path.realpath(f) for f, t in zip(files, targets) if _ext(f) == _ext(t)):
-                if os.path.exists(src):
-                    os.replace(src, src + ".kosmospdf-old")
-                    aside.append(src)
+        for old in [os.path.realpath(f) for f in replaced(files, targets) if in_place] + list(targets):
+            if os.path.lexists(old) and not os.path.isdir(old):
+                os.replace(old, old + ".kosmospdf-old")
+                aside.append(old)
         for tmp, dst in zip(temps, targets):
             os.replace(tmp, dst)
             placed.append(dst)
@@ -657,15 +692,15 @@ def label_files(files, targets, params, position, margin, in_place=False, progre
                 os.remove(path)
             except OSError:
                 pass
-        for src in aside:
+        for old in aside:
             try:
-                os.replace(src + ".kosmospdf-old", src)
+                os.replace(old + ".kosmospdf-old", old)
             except OSError:
                 pass
         raise
-    for src in aside:
+    for old in aside:
         try:
-            os.remove(src + ".kosmospdf-old")
+            os.remove(old + ".kosmospdf-old")
         except OSError:
             pass
     return done
@@ -682,10 +717,15 @@ def designations(files, start):
 
 def targets_for(files, start, naming="exhibit", in_place=True, folder="", carried=None):
     """Where each labelled file is written: beside the file itself (in place), or in folder.
-    carried is {file: the designation of the label it has now}, for those that have one."""
+    In place, a link is followed: the file it points to is the one labelled, in its own folder
+    and under its own name. carried is {file: the designation of the label it has now}, for
+    those that have one."""
     carried = carried or {}
-    return [os.path.join(os.path.dirname(f) if in_place else folder, exhibit_name(f, d, naming, carried.get(f)))
-            for f, d in designations(files, start)]
+    out = []
+    for f, d in designations(files, start):
+        real = os.path.realpath(f) if in_place else f
+        out.append(os.path.join(os.path.dirname(real) if in_place else folder, exhibit_name(real, d, naming, carried.get(f))))
+    return out
 
 
 def folder_problem(folder):
@@ -707,7 +747,12 @@ def files_problem(files, targets, start, in_place, folder=""):
     problem = designation_problem(start)
     if problem:
         return problem
-    sources = {os.path.realpath(f) for f in files}
+    real = [os.path.realpath(f) for f in files]
+    sources = set(real)
+    twice = [f for k, f in enumerate(files) if real[k] in real[:k]]
+    if twice:
+        return ("These files are in the list more than once. Take the extra ones out:\n"
+                + "\n".join(os.path.basename(f) for f in twice[:8]))
     targets = [os.path.realpath(t) for t in targets]
     if len(set(targets)) < len(targets):
         return "Two files would get the same name. Rename one of them first."
@@ -739,7 +784,7 @@ class LabelFilesDialog(QDialog):
         self.setWindowTitle("Label Exhibit Files")
         self.resize(760, 720)
         self._existing = {}
-        self.list = FileList(PDFS_AND_IMAGES, label=self._label)
+        self.list = FileList(PDFS_AND_IMAGES, labels=self._labels)
         self.fields = LabelFields(remembered(self.settings), self.settings, designation_label="Start at")
         self.position = QComboBox()
         self.position.addItems(POSITIONS)
@@ -804,21 +849,21 @@ class LabelFilesDialog(QDialog):
     def targets(self):
         files = self.list.files()
         return targets_for(files, self.fields.params()["designation"], self.naming_key(), self.in_place.isChecked(),
-                           self.folder.text(), {f: self._existing_of(f)[0] for f in files if self._existing_of(f)})
+                           folder_path(self.folder.text()), {f: self._existing_of(f)[0] for f in files if self._existing_of(f)})
 
-    def _label(self, f):
-        for (path, d), target in zip(self.designations(), self.targets()):
-            if path == f:
-                name = os.path.basename(target)
-                old = self._existing_of(f)
-                if old and old[0] != d:
-                    note = f"    (now labelled {old[0]})"
-                elif not old:
-                    note = "    (no label yet)"
-                else:
-                    note = ""
-                return name + ("" if name == os.path.basename(f) else f"    was {os.path.basename(f)}") + note
-        return os.path.basename(f)
+    def _labels(self):
+        out = []
+        for (f, d), target in zip(self.designations(), self.targets()):
+            name = os.path.basename(target)
+            old = self._existing_of(f)
+            if old and old[0] != d:
+                note = f"    (now labelled {old[0]})"
+            elif not old:
+                note = "    (no label yet)"
+            else:
+                note = ""
+            out.append(name + ("" if name == os.path.basename(f) else f"    was {os.path.basename(f)}") + note)
+        return out
 
     def _update(self, *_):
         files = self.list.files()
@@ -842,7 +887,15 @@ class LabelFilesDialog(QDialog):
     def problem(self):
         """Why the files can't be labelled as set up, or None."""
         return files_problem(self.list.files(), self.targets(), self.fields.params()["designation"],
-                             self.in_place.isChecked(), self.folder.text())
+                             self.in_place.isChecked(), folder_path(self.folder.text()))
+
+    def _agreed(self, files, one, several, question):
+        """Ask before replacing files that call for it; True if there are none."""
+        if not files:
+            return True
+        names = "\n".join(os.path.basename(f) for f in files[:8]) + ("\n…" if len(files) > 8 else "")
+        return QMessageBox.question(self, "Label Exhibit Files", f"{one if len(files) == 1 else several}\n\n{names}\n\n{question}",
+                                    QMessageBox.Yes | QMessageBox.Cancel) == QMessageBox.Yes
 
     def accept(self):
         problem = self.problem()
@@ -851,13 +904,20 @@ class LabelFilesDialog(QDialog):
             return
         if self.copies.isChecked():
             existing = [t for t in self.targets() if os.path.exists(t)]
-            if existing:
-                names = "\n".join(os.path.basename(t) for t in existing[:8]) + ("\n…" if len(existing) > 8 else "")
-                r = QMessageBox.question(self, "Label Exhibit Files",
-                                         f"{len(existing)} of the labelled copies are already in that folder:\n\n{names}"
-                                         "\n\nReplace them?", QMessageBox.Yes | QMessageBox.Cancel)
-                if r != QMessageBox.Yes:
-                    return
+            some = f"{len(existing)} of the labelled copies are already in that folder:"
+            if not self._agreed(existing, some, some, "Replace them?"):
+                return
+            self.folder.setText(folder_path(self.folder.text()))      # in full, for what is said of it
+        else:
+            originals = replaced(self.list.files(), self.targets())
+            # As when a file is saved (see MainWindow._write).
+            if not self._agreed(read_only_files(originals), "This file is marked read-only:", "These files are marked read-only:",
+                                "Replace the original anyway?"):
+                return
+            if not self._agreed(signed_files(originals), "This PDF is digitally signed:", "These PDFs are digitally signed:",
+                                "Labelling rewrites the file, so the signature will no longer show as valid, and this replaces "
+                                "the signed original. Label anyway? (Labelled copies leave the originals as they are.)"):
+                return
         s = self.settings
         s.setValue("label_files/position", self.position.currentText())
         s.setValue("label_files/margin", self.margin.value())

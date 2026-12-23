@@ -2,8 +2,8 @@
 
 Inside the Flatpak the app has no network access of its own, so it asks Flatpak, through
 its portal, to look for a newer version and install it. Anywhere else it reads the number
-of the latest release from GitHub and offers the download. Nothing is sent but the
-request itself.
+of the latest version from kosmos.law (on Windows, of the latest release on GitHub, where
+its installer is) and offers the download. Nothing is sent but the request itself.
 
 Inside the Flatpak the same request is also made without being asked, once a day (see
 QuietUpdate), unless that is turned off in Preferences: a new version is installed in the
@@ -27,6 +27,7 @@ except ImportError:         # the Windows build leaves QtDBus out; only the Flat
     QDBusMessage = None
 
 TITLE = "Check for Updates"
+LATEST = "https://kosmos.law/flatpak/latest.json"        # written by tools/flatpak_deploy.sh with each new version
 RELEASE_API = "https://api.github.com/repos/Kosmos-Law/pdf/releases/latest"
 INSTALLER = "https://github.com/Kosmos-Law/pdf/releases/latest/download/KosmosPDF-Setup.exe"
 DOWNLOAD_PAGE = "https://kosmos.law/pdf/"
@@ -46,11 +47,12 @@ def version_key(text):
 
 
 def latest_release(timeout=15):
-    """The version number of the latest release on GitHub."""
-    request = urllib.request.Request(RELEASE_API, headers={"User-Agent": "KosmosPDF",
-                                                           "Accept": "application/vnd.github+json"})
+    """The version number of the latest release. GitHub has only those with a Windows installer
+    (it stops at 0.5.4), so every other system asks where the Flatpak is published."""
+    url, key = (RELEASE_API, "tag_name") if sys.platform == "win32" else (LATEST, "version")
+    request = urllib.request.Request(url, headers={"User-Agent": "KosmosPDF", "Accept": "application/json"})
     with urllib.request.urlopen(request, timeout=timeout) as reply:
-        return json.load(reply)["tag_name"].lstrip("vV")
+        return json.load(reply)[key].lstrip("vV")
 
 
 class ReleaseCheck(QObject):
@@ -63,7 +65,7 @@ class ReleaseCheck(QObject):
     def _run(self):
         try:
             found = latest_release(), ""
-        except Exception as exc:        # no network, GitHub down, an answer that makes no sense
+        except Exception as exc:        # no network, the server down, an answer that makes no sense
             found = "", str(getattr(exc, "reason", None) or exc)
         try:
             self.done.emit(*found)
@@ -107,7 +109,8 @@ class FlatpakUpdate(QObject):
         elif status == EMPTY:
             self._finish("current", "")
         elif status == DONE:
-            self._finish("updated", "")
+            # Something was installed, but perhaps only the runtime the app uses, not the app.
+            self._finish("updated" if superseded() else "current", "")
         else:
             denied = str(info.get("error", "")).endswith("AccessDenied")
             self._finish("denied" if denied else "failed", str(info.get("error_message", "")))
@@ -131,6 +134,7 @@ def superseded():
 
 
 QUIET_EVERY = 24 * 3600     # seconds between the unasked requests
+QUIET_RETRY = 3 * 3600      # and after one that failed, or was cut short by closing the app
 AUTOMATIC, LAST_QUIET = "updates/automatic", "updates/last_quiet"
 
 
@@ -180,7 +184,8 @@ class QuietUpdate(QObject):
         from .dialogs import settings
         if self.worker is not None or self.told or not quiet_due():
             return
-        settings().setValue(LAST_QUIET, time.time())
+        # Until Flatpak has answered (see done), this counts only as a try, due again before the day is out.
+        settings().setValue(LAST_QUIET, time.time() - QUIET_EVERY + QUIET_RETRY)
         win = self.window()
         x11 = win is not None and QGuiApplication.platformName() == "xcb"
         self.worker = FlatpakUpdate(self)
@@ -191,6 +196,9 @@ class QuietUpdate(QObject):
         worker, self.worker = self.worker, None
         if worker is not None:
             worker.deleteLater()
+        if outcome != "failed":
+            from .dialogs import settings
+            settings().setValue(LAST_QUIET, time.time())
         if outcome == "updated" or (outcome == "current" and superseded()):
             self.told = True        # once is enough: nothing more can be done until the app is reopened
             self.box = QMessageBox(QMessageBox.Information, "Kosmos PDF",

@@ -15,8 +15,6 @@ import os
 import re
 import sys
 
-DESIGNATION_MAX = 12      # as the label dialog's field allows
-
 DESCRIPTION = """\
 Put exhibit labels on PDFs (or images, which become PDFs) without opening a window.
 An exhibit label is the coloured sticker on an exhibit's first page: a caption across
@@ -39,7 +37,10 @@ One of --in-place or --folder is needed. --in-place replaces each file and, unle
 --naming keep is given, renames it "Exhibit 3 - Contract.pdf"; an image is kept, with
 the labelled PDF made of it beside it. --folder leaves the files as they are and writes
 labelled copies there. Either way, nothing is replaced unless every file was labelled
-without a problem.
+without a problem. With --in-place, a digitally signed PDF is refused unless
+--replace-signed is given (labelling rewrites the file, so its signature is no longer
+valid), and a read-only file unless --replace-read-only is. A link is followed: the file
+it points to is the one labelled and renamed, in its own folder.
 
 The label is --preset's caption, colour and size, or the built-in default (a yellow
 Standard label captioned "Exhibit"), with --caption, --color and --size changing any
@@ -121,8 +122,8 @@ def _params(args, settings):
     start = args.start.strip()
     if not start:
         raise Problem("--start needs the first file's number or letter.")
-    if len(start) > DESIGNATION_MAX:
-        raise Problem(f"--start is longer than a label holds ({DESIGNATION_MAX} characters).")
+    if len(start) > labels.DESIGNATION_MAX:       # as the label dialog's field allows
+        raise Problem(f"--start is longer than a label holds ({labels.DESIGNATION_MAX} characters).")
     params["designation"] = start
     return params
 
@@ -190,6 +191,7 @@ def cmd_show(args):
 
 def cmd_apply(args):
     from . import labels
+    from .dialogs import folder_path
     settings = _settings()
     files = _files(args.files)
     params = _params(args, settings)
@@ -199,7 +201,7 @@ def cmd_apply(args):
     in_place = args.in_place
     if not in_place and not args.folder.strip():
         raise Problem("--folder needs the name of a folder for the labelled copies.")
-    folder = "" if in_place else os.path.abspath(args.folder)
+    folder = "" if in_place else folder_path(args.folder)
     existing = {f: _labels_in(f) for f in files}          # also checks that each can be read
     # The file's own label is the first on its first page, which is the one label_file changes.
     own = {f: found[0]["designation"] for f, found in existing.items() if found and found[0]["page"] == 1}
@@ -212,6 +214,15 @@ def cmd_apply(args):
         if there:
             raise Problem("These labelled copies are already in that folder; pass --overwrite to replace them:\n"
                           + "\n".join(there))
+    if in_place:
+        originals = labels.replaced(files, targets)
+        kept = [] if args.replace_read_only else labels.read_only_files(originals)
+        if kept:
+            raise Problem("These files are marked read-only; pass --replace-read-only to replace them anyway:\n" + "\n".join(kept))
+        signed = [] if args.replace_signed else labels.signed_files(originals)
+        if signed:
+            raise Problem("These PDFs are digitally signed, and labelling them would leave their signatures no longer valid; use "
+                          "--folder to label copies, or pass --replace-signed to replace the signed originals:\n" + "\n".join(signed))
     plan = [{"source": f, "file": t, "designation": d, "relabelled": f in own,
              "previous_designations": [own[f]] if f in own else [],
              "other_labels": [{"page": x["page"], "designation": x["designation"]} for x in existing[f][f in own:]]}
@@ -261,6 +272,9 @@ def build_parser():
     p.add_argument("--naming", choices=["exhibit", "keep"], default="exhibit",
                    help='exhibit: name each file "Exhibit 3 - Contract.pdf" (the default); keep: keep its name')
     p.add_argument("--overwrite", action="store_true", help="with --folder, replace labelled copies already there")
+    p.add_argument("--replace-signed", action="store_true",
+                   help="with --in-place, replace digitally signed PDFs too (their signatures will no longer be valid)")
+    p.add_argument("--replace-read-only", action="store_true", help="with --in-place, replace files marked read-only too")
     p.add_argument("--dry-run", action="store_true", help="print what would be done, and change nothing")
     p.set_defaults(run=cmd_apply)
     return parser

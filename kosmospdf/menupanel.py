@@ -266,6 +266,8 @@ class MenuPanel(Panel):
         self.search_only = set()        # sections that have no row: their commands are found by searching
         self.keep = set()               # widgets a click on which does not close the menu (its button)
         self.at = QPoint(EDGE, EDGE)
+        self.before = None              # what had the keyboard when the menu opened
+        self.left_for_another = False   # whether the menu closed because the keyboard went elsewhere
         self.hide()
         QApplication.instance().focusChanged.connect(self.focus_moved)
 
@@ -284,6 +286,8 @@ class MenuPanel(Panel):
     def popup(self, at):
         """Open with the top left corner at `at` (in the window), the caret in the search box."""
         self.at = at
+        if not self.isVisible():
+            self.before = self.window().focusWidget()
         self.search.blockSignals(True)
         self.search.clear()
         self.search.blockSignals(False)
@@ -299,8 +303,16 @@ class MenuPanel(Panel):
         QApplication.instance().removeEventFilter(self)
         self.linger.stop()
         self.close_sub()
+        self.left_for_another = self.window().focusWidget() not in (None, self.search)     # (hiding moves it on)
         self.hide()
         self.closed.emit()
+
+    def came_from(self):
+        """What had the keyboard when the menu opened, if it can have it again; else None."""
+        try:
+            return self.before if self.before is not None and self.before.isVisible() and self.before.isEnabled() else None
+        except RuntimeError:
+            return None                 # deleted since
 
     def focus_moved(self, _old, new):
         if self.isVisible() and new is not None and new is not self.search:

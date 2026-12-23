@@ -6,6 +6,7 @@ space; what the user sees is the rotated page. Convert with
 (PDF -> screen).
 """
 import collections
+import contextlib
 import itertools
 import os
 import re
@@ -16,6 +17,7 @@ import tempfile
 import time
 
 import pymupdf as fitz
+import shiboken6
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QMimeData, QObject, Signal
 from PySide6.QtGui import QImageIOHandler, QImageReader, QTransform
 
@@ -30,6 +32,7 @@ PAGE_SIZES = {
     "A4": (595, 842),
 }
 UNDO_LIMIT = 20
+PASSWORD_LIMIT = 40       # the longest password PyMuPDF will protect a file with
 SCAN_IMAGE_SHARE = 0.25   # images covering this much of a page, with no text, look like a scan
 
 
@@ -187,6 +190,23 @@ def _tokens(stream):
         out.append([kind, stream[i:j]])
         i = j
     return out
+
+
+def _without_alternatives(stream):
+    """A content stream without the text that stands in for what it shows, written into the
+    stream itself: /ActualText, /Alt and /E (what an abbreviation stands for)."""
+    if not stream or not re.search(rb"/(?:ActualText|Alt|E)[\s(<]", stream):
+        return stream
+    out, tokens, at = [], _tokens(stream), 0
+    while at < len(tokens):
+        if tokens[at][0] == "name" and tokens[at][1] in (b"/ActualText", b"/Alt", b"/E"):
+            after = next((n for n in range(at + 1, len(tokens)) if tokens[n][0] != "ws"), at)
+            if tokens[after][0] == "str":
+                at = after + 1
+                continue
+        out.append(tokens[at][1])
+        at += 1
+    return b"".join(out)
 
 
 def _shows(tokens):
@@ -352,10 +372,9 @@ def redact_page(page, areas, style="black"):
             for r in areas:
                 page.draw_rect(r, color=border, fill=fill, width=0.75 if border else 0)
         # Text that stands in for the page's content, written into the content itself.
-        hidden = re.compile(rb"/(?:ActualText|Alt)\s*(?:\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\)|<(?!<)[^>]*>)", re.S)
         for xref in page.get_contents():
             stream = doc.xref_stream(xref)
-            cleaned = hidden.sub(b"", stream) if stream else stream
+            cleaned = _without_alternatives(stream)
             if cleaned != stream:
                 doc.update_stream(xref, cleaned)
         if kept and spots:                    # last, as each pass above writes the page's text out again
@@ -364,25 +383,74 @@ def redact_page(page, areas, style="black"):
         page.set_rotation(rotation)
 
 
+def _pdf(doc):
+    """The document as MuPDF's own functions take it, for what PyMuPDF has no call for."""
+    return doc.this if isinstance(doc.this, fitz.mupdf.PdfDocument) else fitz.mupdf.PdfDocument(doc.this)
+
+
+def _rename_key(doc, was, to):
+    """Give an entry of the document's catalog another name. Returns whether there was one."""
+    m = fitz.mupdf
+    catalog = m.pdf_load_object(_pdf(doc), doc.pdf_catalog())
+    val = m.pdf_dict_gets(catalog, was)
+    if not val.m_internal:
+        return False
+    m.pdf_dict_puts(catalog, to, val)
+    m.pdf_dict_dels(catalog, was)
+    return True
+
+
+def _forget_keys(obj):
+    """Drop from a PDF object, and from every dictionary written inside it, what could repeat
+    the page's content: replacement and alternative text, the metadata and private data other
+    programs hang on pages and pictures, and files associated with them."""
+    m = fitz.mupdf
+    if m.pdf_is_array(obj):
+        inside = [m.pdf_array_get(obj, n) for n in range(m.pdf_array_len(obj))]
+    elif m.pdf_is_dict(obj):
+        for key in ("ActualText", "Alt", "E", "Metadata", "PieceInfo", "AF"):
+            val = m.pdf_dict_gets(obj, key)
+            # (A font or picture may happen to be named "Alt" or "E" in a page's resources.)
+            if val.m_internal and (m.pdf_is_string(val) or key in ("Metadata", "PieceInfo", "AF") or key == "Alt" and m.pdf_is_array(val)):
+                m.pdf_dict_dels(obj, key)
+        inside = [m.pdf_dict_get_val(obj, n) for n in range(m.pdf_dict_len(obj))]
+    else:
+        return
+    for o in inside:
+        if not m.pdf_is_indirect(o):         # (those are objects of their own, and come up by themselves)
+            _forget_keys(o)
+
+
 def forget_alternatives(doc):
-    """Drop what a tagged PDF keeps beside the pages that could repeat redacted content: the
-    structure tree and the replacement and alternative text hung on it, and each page's
-    stored thumbnail picture."""
+    """Drop what a PDF keeps beside the pages that could repeat redacted content: the
+    structure tree and the replacement and alternative text hung on it, the second copy of a
+    form's values that an XFA form holds, other programs' metadata and private data, and each
+    page's stored thumbnail picture."""
+    m = fitz.mupdf
     catalog = doc.pdf_catalog()
-    for key in ("StructTreeRoot", "MarkInfo"):
+    for key in ("StructTreeRoot", "MarkInfo", "NeedsRendering"):
         if doc.xref_get_key(catalog, key)[0] != "null":
             doc.xref_set_key(catalog, key, "null")
+    pdf = _pdf(doc)
+    form = m.pdf_dict_gets(m.pdf_load_object(pdf, catalog), "AcroForm")
+    if m.pdf_is_dict(form):
+        m.pdf_dict_dels(form, "XFA")         # (xref_set_key can't reach into a form that is an object of its own)
     for page in doc:
         if doc.xref_get_key(page.xref, "Thumb")[0] != "null":
             doc.xref_set_key(page.xref, "Thumb", "null")
     for xref in range(1, doc.xref_length()):
         try:
-            keys = doc.xref_get_keys(xref)
+            text = doc.xref_object(xref, compressed=True)
         except Exception:
             continue
-        for key in ("ActualText", "Alt"):
-            if key in keys:
-                doc.xref_set_key(xref, key, "null")
+        if re.search(r"/(ActualText|Alt|E|Metadata|PieceInfo|AF)\b", text):
+            _forget_keys(m.pdf_load_object(pdf, xref))
+        # Content kept outside the pages' own: forms placed on a page, the look of annotations, patterns.
+        if doc.xref_is_stream(xref) and re.search(r"/Subtype\s*/Form\b|/PatternType\s+1\b", text):
+            stream = doc.xref_stream(xref)
+            cleaned = _without_alternatives(stream)
+            if cleaned != stream:
+                doc.update_stream(xref, cleaned)
 
 
 def is_signed(doc):
@@ -521,8 +589,49 @@ def load_any(path, page_size="Letter"):
     """Open a PDF or image file and return a fitz PDF document."""
     if is_image(path):
         return image_to_pdf(path, page_size)
-    doc = fitz.open(stream=open(path, "rb").read(), filetype="pdf")
+    return open_pdf(open(path, "rb").read())
+
+
+def open_pdf(data):
+    """Open the bytes of a PDF. MuPDF goes by what the bytes are, whatever they are said to be:
+    a web page or a picture saved under a .pdf name opens as a document that isn't a PDF, and
+    asking that for its objects crashes the program."""
+    doc = fitz.open(stream=data, filetype="pdf")
+    if not doc.is_pdf:
+        doc.close()
+        raise ValueError("it is not a PDF.")
     return doc
+
+
+def own_attributes(doc):
+    """Write onto each page the size, crop, rotation and resources it takes from the page tree
+    above it, and take them off the tree. A page moved or inserted beside others goes under
+    their part of the tree, and would otherwise take on its size and rotation and lose its
+    own fonts and pictures."""
+    m = fitz.mupdf
+    pdf = _pdf(doc)
+    names = [m.pdf_new_name(k) for k in ("MediaBox", "CropBox", "Rotate", "Resources")]
+    pages = []
+    for i in range(doc.page_count):
+        with contextlib.suppress(Exception):    # a damaged PDF may list a page that isn't there
+            pages.append(m.pdf_load_object(pdf, doc.page_xref(i)))
+    above = {}                              # the parts of the tree over the pages
+    for page in pages:
+        node = m.pdf_dict_gets(page, "Parent")
+        while m.pdf_is_indirect(node) and m.pdf_is_dict(node) and m.pdf_to_num(node) not in above:
+            above[m.pdf_to_num(node)] = node
+            node = m.pdf_dict_gets(node, "Parent")
+    if not any(m.pdf_dict_get(node, k).m_internal for node in above.values() for k in names):
+        return
+    for page in pages:
+        for k in names:
+            if not m.pdf_dict_get(page, k).m_internal:
+                given = m.pdf_dict_get_inheritable(page, k)
+                if given.m_internal:
+                    m.pdf_dict_put(page, k, m.pdf_deep_copy_obj(given))
+    for node in above.values():
+        for k in names:
+            m.pdf_dict_del(node, k)
 
 
 def pages_mime(pdoc, pages):
@@ -562,6 +671,15 @@ def parse_da_fontsize(doc, annot, default=12.0):
         except (ValueError, IndexError):
             pass
     return default
+
+
+class NotPutBack(OSError):
+    """A save failed part way, and so did putting the file back as it was."""
+
+
+class PasswordTooLong(ValueError):
+    """The password a file was opened with is longer than a save can protect it with. The
+    message says what to do; PdfDocument.save(path, unprotected=True) saves it without one."""
 
 
 class PdfDocument(QObject):
@@ -654,8 +772,10 @@ class PdfDocument(QObject):
             for finish in list(self._settlers):
                 try:
                     finish()
-                except RuntimeError:        # its view has been deleted
-                    self._settlers.remove(finish)
+                except RuntimeError:
+                    if shiboken6.isValid(getattr(finish, "__self__", self)):
+                        raise               # the note couldn't be put on its page: not to be passed over
+                    self._settlers.remove(finish)       # its view has been deleted
         finally:
             self._settling = False
 
@@ -666,6 +786,22 @@ class PdfDocument(QObject):
         del self._undo[:-UNDO_LIMIT]
         self._redo.clear()
         self._state = next(self._states)
+
+    @contextlib.contextmanager
+    def changing(self):
+        """A checkpoint, and the change it is for: if that fails part way, the document and
+        what can be undone and redone are put back as they were."""
+        self.settle()
+        before = self._undo[:], self._redo[:], self._state
+        self.checkpoint()
+        try:
+            yield
+        except BaseException:
+            data = self._undo[-1][0]
+            self._undo, self._redo, self._state = before
+            self._swap(fitz.open("pdf", data))
+            self.structure_changed.emit()
+            raise
 
     def can_undo(self):
         return bool(self._undo)
@@ -692,14 +828,10 @@ class PdfDocument(QObject):
     def replace(self, data, checkpoint=True, state=None):
         """Swap in new document bytes (undo, OCR output, PDF/A output). state: the state
         these bytes are, when it is one the document has been in (undo and redo)."""
+        new = open_pdf(data)                  # before anything else: bytes that aren't a PDF leave all as it was
         if checkpoint:
             self.checkpoint()
-        new = fitz.open("pdf", data)          # before the old one is let go: bytes that aren't a PDF leave it as it was
-        self.doc.close()
-        self.doc = new
-        self.generation += 1
-        self._versions.clear()
-        self._needs_ocr.clear()
+        self._swap(new)
         if state is None:
             self.set_modified(True)
         else:
@@ -710,6 +842,13 @@ class PdfDocument(QObject):
                 self.set_modified(True)
         self.structure_changed.emit()
 
+    def _swap(self, new):
+        self.doc.close()
+        self.doc = new
+        self.generation += 1
+        self._versions.clear()
+        self._needs_ocr.clear()
+
     # --- page operations ----------------------------------------------------
     def edited(self, pages):
         """Call after changing page contents in place (annotations, stamps)."""
@@ -719,23 +858,24 @@ class PdfDocument(QObject):
 
     def rotate(self, pages, delta):
         from .labels import fix_rotation       # (labels imports the dialogs, which import this module)
-        self.checkpoint()
-        for i in pages:
-            page = self.doc[i]
-            page.set_rotation((page.rotation + delta) % 360)
-            fix_rotation(page)                   # exhibit labels turn with it, so they still read upright
+        with self.changing():
+            for i in pages:
+                page = self.doc[i]
+                page.set_rotation((page.rotation + delta) % 360)
+                fix_rotation(page)               # exhibit labels turn with it, so they still read upright
         self.edited(pages)
 
     def delete_pages(self, pages):
         if not pages:
             return
-        self.checkpoint()
-        self.doc.delete_pages(sorted(set(pages)))
+        with self.changing():
+            self.doc.delete_pages(sorted(set(pages)))
         self.set_modified(True)
         self.structure_changed.emit()
 
     def move_pages(self, pages, dest):
         """Move pages so they sit before original index `dest`. Returns their new indices."""
+        own_attributes(self.doc)         # (first, as reading every page corrects a wrong page count)
         pages = sorted(set(pages))
         moving = set(pages)
         before = [i for i in range(dest) if i not in moving]
@@ -743,15 +883,15 @@ class PdfDocument(QObject):
         order = before + pages + after
         if order == list(range(self.page_count)):
             return pages
-        self.checkpoint()
-        # One page at a time (not doc.select, which rebuilds the document's catalog and drops
-        # its attachments, form, page labels and metadata).
-        now = list(range(self.page_count))
-        for at, i in enumerate(order):
-            if now[at] != i:
-                was = now.index(i)
-                self.doc.move_page(was, at)
-                now.insert(at, now.pop(was))
+        with self.changing():
+            # One page at a time (not doc.select, which rebuilds the document's catalog and drops
+            # its attachments, form, page labels and metadata).
+            now = list(range(self.page_count))
+            for at, i in enumerate(order):
+                if now[at] != i:
+                    was = now.index(i)
+                    self.doc.move_page(was, at)
+                    now.insert(at, now.pop(was))
         self.set_modified(True)
         self.structure_changed.emit()
         return list(range(len(before), len(before) + len(pages)))
@@ -765,24 +905,28 @@ class PdfDocument(QObject):
 
     def insert_doc(self, src, at):
         """Insert all pages of fitz document `src` before index `at`. Returns new indices."""
+        if src.is_encrypted:
+            raise ValueError("it is protected by a password.")
         at = max(0, min(at, self.page_count))
         n = src.page_count
         if not n:
             return []
-        self.checkpoint()
-        self.doc.insert_pdf(src, start_at=at if at < self.page_count else -1)
+        with self.changing():
+            own_attributes(self.doc)
+            self.doc.insert_pdf(src, start_at=at if at < self.page_count else -1)
         self.set_modified(True)
         self.structure_changed.emit()
         return list(range(at, at + n))
 
     def insert_bytes(self, data, at):
-        with fitz.open("pdf", data) as src:
+        with open_pdf(data) as src:
             return self.insert_doc(src, at)
 
     def insert_blank(self, at):
         ref = self.doc[min(at, self.page_count - 1)].rect if self.page_count else fitz.paper_rect("letter")
-        self.checkpoint()
-        self.doc.new_page(pno=at if at < self.page_count else -1, width=ref.width, height=ref.height)
+        with self.changing():
+            own_attributes(self.doc)
+            self.doc.new_page(pno=at if at < self.page_count else -1, width=ref.width, height=ref.height)
         self.set_modified(True)
         self.structure_changed.emit()
 
@@ -796,19 +940,34 @@ class PdfDocument(QObject):
         redacting never changes the original; and the copy has no undo history, so the
         removed content can't be brought back into it. Each redacted area is left as a box
         in the given style (see REDACT_STYLES). The copy also leaves out the document's
-        properties, bookmarks and attached files (see forget_carried)."""
+        properties, bookmarks and attached files (see forget_carried).
+
+        Layers are left out while redacting, so that everything counts as showing: text on a
+        layer that is turned off isn't found under a mark, and would stay in the file for
+        anyone who turns the layer on. The copy then has its layers back, on or off as before."""
         self.settle()
         doc = fitz.open("pdf", self.doc.tobytes())
+        layers = _rename_key(doc, "OCProperties", "KosmosLayers")
+        if layers:
+            doc = fitz.open("pdf", doc.tobytes())       # (which layers there are is read when a file is opened)
         claim_store(doc)
         redacted = False
         for page in doc:
+            # The marks are read with the page unturned, as redact_page works on it: turned back by
+            # PyMuPDF they come out in the wrong place on a page that has a scale of its own (UserUnit).
+            rotation = page.rotation
+            page.set_rotation(0)
             areas = [fitz.Rect(a.rect) for a in page.annots(types=[fitz.PDF_ANNOT_REDACT])]
+            page.set_rotation(rotation)
             if areas:
                 redact_page(page, areas, style)
                 redacted = True
         if redacted:
             forget_alternatives(doc)
             forget_carried(doc)
+        if layers:
+            _rename_key(doc, "KosmosLayers", "OCProperties")
+            doc = fitz.open("pdf", doc.tobytes())
         copy = PdfDocument(doc, title=f"{os.path.splitext(self.title)[0]} - Redacted.pdf")
         copy.folder = self.folder
         copy.password, copy.permissions, copy.owner = self.password, self.permissions, self.owner
@@ -816,9 +975,9 @@ class PdfDocument(QObject):
         return copy
 
     def flatten(self):
-        self.checkpoint()
-        claim_store(self.doc)
-        self.doc.bake(annots=True, widgets=True)
+        with self.changing():
+            claim_store(self.doc)
+            self.doc.bake(annots=True, widgets=True)
         self.generation += 1
         self.set_modified(True)
         self.structure_changed.emit()
@@ -831,33 +990,92 @@ class PdfDocument(QObject):
         self.settle()
         return fitz.open("pdf", self.doc.tobytes())
 
-    def save(self, path):
+    def _check_reads_back(self, data):
+        """Refuse to write a file that couldn't be opened again: a damaged PDF whose list of
+        pages names one that isn't there can be read as it is, but not once it is rewritten."""
+        with fitz.open("pdf", data) as back:
+            if back.needs_pass:
+                back.authenticate(self.password)
+            for i in range(self.page_count):
+                try:
+                    back.load_page(i)
+                except Exception:
+                    try:
+                        self.doc.load_page(i)
+                    except Exception:
+                        continue            # no worse than the file as it was opened
+                    raise ValueError(f"This PDF is damaged: page {i + 1} is missing from it, and a file saved from it could not "
+                                     "be opened again. Nothing was saved. Delete that page, then save.") from None
+
+    @staticmethod
+    def _copy_over(tmp, target):
+        """Write tmp over a file that can't be replaced in one step. If that fails part way (a
+        full disk, a stick pulled out), what was there before is put back."""
+        def read():
+            with open(target, "rb") as f:
+                return f.read()
+
+        def put(data):
+            with open(target, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())        # on the disk itself, before the other copy is deleted
+        try:
+            old = read()
+        except FileNotFoundError:
+            old = None
+        with open(tmp, "rb") as f:
+            new = f.read()
+        try:
+            put(new)
+        except BaseException as exc:
+            try:
+                if old is None:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(target)
+                elif read() != old:
+                    put(old)
+            except OSError:
+                raise NotPutBack(f"{exc}\nThe file that was there could not be put back either, and may be incomplete. "
+                                 f"The whole document, with your changes, is in {tmp}; copy it from there.") from exc
+            raise
+
+    def save(self, path, unprotected=False):
         """Full rewrite with garbage collection, so redacted content does not survive in
         orphaned objects, written atomically next to the target. A file opened with a
-        password is protected again with that password. A link is followed, so the file it
-        points to is the one replaced, and the file keeps its permissions."""
+        password is protected again with that password (unless unprotected is asked for: then
+        the file, and this document from there on, has none). A link is followed, so the file
+        it points to is the one replaced, and the file keeps its permissions."""
         target = os.path.realpath(path)
         lent = in_portal(target)
+        protection = {}
+        if self.password is not None and not unprotected:
+            if len(self.password) > PASSWORD_LIMIT:
+                raise PasswordTooLong(
+                    f"This file's password is longer than {PASSWORD_LIMIT} characters, which is the most Kosmos PDF can protect a file "
+                    "with. Nothing was saved. To keep your changes, select all the pages, choose Copy Pages to New PDF, "
+                    "and save that copy; it will have no password.")
+            # The user's password opens the file as before, with the same restrictions.
+            # The owner's password isn't known unless that was the one typed, so the
+            # file gets a new, random one: nothing then lifts the restrictions, which
+            # is nearer the file as it was than letting the user's password lift them.
+            protection = dict(encryption=fitz.PDF_ENCRYPT_AES_256, user_pw=self.password,
+                              owner_pw=self.password if self.owner else secrets.token_urlsafe(24),
+                              permissions=self.permissions if self.permissions is not None else 4095)
         # Beside the target, so that putting it in place is one step; a file lent by the
-        # portal has no "beside", so that one is written elsewhere and copied over it.
-        tmp = os.path.join(tempfile.gettempdir(), f"kosmospdf-{secrets.token_hex(8)}.pdf") if lent \
+        # portal has no "beside", so that one is written elsewhere and copied over it. (The
+        # Flatpak's own cache folder can be reached from outside it; its /tmp can't.)
+        cache = os.environ.get("XDG_CACHE_HOME", "")
+        tmp = os.path.join(cache if os.path.isdir(cache) else tempfile.gettempdir(), f"kosmospdf-{secrets.token_hex(8)}.pdf") if lent \
             else os.path.join(os.path.dirname(target), f".{secrets.token_hex(6)}.kosmospdf-tmp")   # (short: the name it replaces may be near the limit)
-        out = self._written()
+        with self._written() as out:
+            data = out.tobytes(garbage=3, deflate=True, **protection)
+        self._check_reads_back(data)
         try:
-            if self.password is not None:
-                # The user's password opens the file as before, with the same restrictions.
-                # The owner's password isn't known unless that was the one typed, so the
-                # file gets a new, random one: nothing then lifts the restrictions, which
-                # is nearer the file as it was than letting the user's password lift them.
-                out.save(tmp, garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_AES_256,
-                         user_pw=self.password,
-                         owner_pw=self.password if self.owner else secrets.token_urlsafe(24),
-                         permissions=self.permissions if self.permissions is not None else 4095)
-            else:
-                out.save(tmp, garbage=3, deflate=True)
+            with open(tmp, "wb") as f:        # (not by MuPDF, which can't write to a folder whose name isn't UTF-8)
+                f.write(data)
             if lent:
-                with open(tmp, "rb") as src, open(target, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                self._copy_over(tmp, target)
                 os.unlink(tmp)
             else:
                 try:
@@ -865,14 +1083,16 @@ class PdfDocument(QObject):
                 except OSError:           # a new file
                     pass
                 os.replace(tmp, target)
+        except NotPutBack:                # that copy is now the only whole one
+            raise
         except BaseException:
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
             raise
-        finally:
-            out.close()
+        if unprotected:
+            self.password, self.permissions, self.owner = None, None, False
         self.path = path
         self.title = os.path.basename(path)
         self.folder = os.path.dirname(path)

@@ -71,7 +71,8 @@ Homepage=https://kosmos.law/
 Icon=$url/kosmospdf.svg
 GPGKey=$gpgkey
 EOF
-# For the landing page, if it wants to show the current version.
+# The current version. Check for Updates reads it in a copy installed from source (see
+# LATEST in kosmospdf/updates.py), so its name and its "version" key are to stay as they are.
 printf '{"app": "%s", "version": "%s", "date": "%s"}\n' "$app" "$version" "$(date -u +%Y-%m-%d)" > "$extra/latest.json"
 
 echo "==> Deploying Kosmos PDF $version (built from $commit) to $1 ($host:$dir, $url)"

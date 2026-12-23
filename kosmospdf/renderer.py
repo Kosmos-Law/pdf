@@ -12,20 +12,24 @@ every page used to be; when enough pages have changed, a fresh snapshot is taken
 edit shows at once, and the helpers never draw a page as it used to be.
 
 Everything falls back to drawing in the window's process: before the helpers are up, for a
-document too large to copy, and for good if the helpers can't be started or die.
+document too large to copy, and for good if the helpers can't be started or die. Except a
+page that a helper never finished, or died drawing: in the window's process that page would
+freeze the app or take it down, so it is only ever shown as a stand-in (see stand_in).
 """
 import atexit
+import hashlib
 import itertools
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
 import time
 import weakref
 
-from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
-from PySide6.QtGui import QImage
+from PySide6.QtCore import QCoreApplication, QObject, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QImage, QPainter
 
 # Set KOSMOSPDF_RENDER_WORKERS=0 to draw everything in the window's process.
 WORKERS = max(0, int(os.environ.get("KOSMOSPDF_RENDER_WORKERS") or min(2, max(1, (os.cpu_count() or 2) - 1))))
@@ -33,7 +37,7 @@ SNAPSHOT_DELAY = 300          # ms after a change before a fresh snapshot is con
 STALE_PAGES = 8               # this many pages changed since the snapshot calls for a fresh one
 SNAPSHOT_MAX = 400 << 20      # a document larger than this is not copied to the helpers
 HANG = 30                     # seconds on one page after which a helper is taken to be stuck
-RESTARTS = 3                  # stuck helpers replaced in one run of the app; after that they are just stopped
+RESTARTS = 3                  # helpers lost to a page (stuck on it, or crashed) replaced in one run of the app
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
@@ -49,6 +53,44 @@ def worker_command():
     # folder, and with -P where Python has it (3.11) the current folder isn't used at all.
     safe = ["-P"] if sys.version_info >= (3, 11) else []
     return [sys.executable, *safe, "-m", "kosmospdf.renderworker"], env, root
+
+
+def content_mark(doc, xref):
+    """What tells the content of the page with this object number from what it is after a
+    change to it: its content streams and the resources they use. Notes and highlights, its
+    rotation and its place in the document don't count, as they leave what it draws the same."""
+    h = hashlib.sha256()
+    for name in ("Contents", "Resources"):
+        kind, value = doc.xref_get_key(xref, name)
+        h.update(f"{name} {kind} {value}".encode("utf-8", "replace"))
+        for n in map(int, re.findall(r"(\d+) 0 R", value) if name == "Contents" or kind == "xref" else ()):
+            try:
+                h.update(doc.xref_object(n).encode("utf-8", "replace"))
+                h.update((doc.xref_stream_raw(n) or b"") if doc.xref_is_stream(n) else b"")
+            except Exception:           # a number the file has no object for
+                pass
+    return h.digest()
+
+
+def stand_in(pdoc, key, scale):
+    """The picture shown for a page that can't be drawn safely: its size, and a line saying
+    so. None if the document has no page with this key any more."""
+    i = next((i for i in range(pdoc.page_count) if pdoc.key(i) == key), None)
+    if i is None:
+        return None
+    r = pdoc.doc[i].rect
+    w, h = max(1, round(r.width * scale)), max(1, round(r.height * scale))
+    image = QImage(w, h, QImage.Format_RGB32)
+    image.fill(QColor("#f1f1f1"))
+    p = QPainter(image)
+    font = p.font()
+    font.setPixelSize(max(9, w // 26))
+    p.setFont(font)
+    p.setPen(QColor("#555555"))
+    p.drawText(QRectF(w * 0.08, 0, w * 0.84, h), Qt.AlignCenter | Qt.TextWordWrap,
+               "This page can't be shown. It is still in the document.")
+    p.end()
+    return image
 
 
 class Worker:
@@ -153,6 +195,9 @@ class Snapshot:
         self.skip = None            # the generation found too large to copy
         self.loaded = set()         # workers that have opened it
         self.failed = set()         # page keys a helper tried to draw and couldn't
+        self.stuck = {}             # page xref -> content marks a helper never finished, or died drawing
+        self.judged = {}            # page key -> whether its content is one of those
+        self.retry = False          # a page in stuck has new content: a helper is to try it (see _hopeless)
         self.pending = set()        # workers yet to say whether they could
         self.timer = QTimer(service, singleShot=True)
         self.timer.timeout.connect(lambda: service._refresh(uid))
@@ -182,7 +227,9 @@ class Renderer(QObject):
     # --- what the views ask ----------------------------------------------------
     def state(self, pdoc, key):
         """Whether a helper can draw the page with this key: "ready"; "soon", when one will be
-        able to shortly (the helpers are starting, or a snapshot is on its way); or "no"."""
+        able to shortly (the helpers are starting, or a snapshot is on its way); or "no".
+        A page that has stuck or crashed a helper is always "ready", so that it is asked for
+        (see want) and never drawn by whoever is asking."""
         if not WORKERS:
             return "no"
         st = self.docs.get(pdoc.uid)
@@ -191,9 +238,11 @@ class Renderer(QObject):
             if not self.started:
                 self.started = True
                 self.workers = [Worker(self) for _ in range(WORKERS)]
-        if not self._alive():
-            return "no"
         if key in st.failed:
+            return "no"
+        if key[2] in st.stuck:
+            return "ready"
+        if not self._alive():
             return "no"
         if key in st.keymap:
             return "ready" if st.loaded else "soon" if st.pending else "no"
@@ -207,14 +256,62 @@ class Renderer(QObject):
         """Have these drawn for owner, the most urgent first, in place of anything it asked
         for before and is still waiting its turn. Each request is (page key, scale, token);
         the answer comes as owner.render_done(token, image), where image is a QImage, or
-        None when the page can't be drawn here after all and the owner should look again."""
+        None when the page can't be drawn here after all and the owner should look again. A
+        page that stuck or crashed a helper is answered with a stand-in."""
         in_hand = {x.job[2] for x in self.workers if x.job and x.job[1]() is owner}
         requests = [r for r in requests if r[2] not in in_hand]
+        given_up = [r for r in requests if self.given_up(pdoc, r[0])]
+        if given_up:
+            requests = [r for r in requests if r not in given_up]
+            ref = weakref.ref(owner)        # answered once this is done with, as the owner may be painting
+            QTimer.singleShot(0, self, lambda: self._stand_in(ref, pdoc, given_up))
         if requests:
             self.wants[id(owner)] = [priority, next(self._ids), weakref.ref(owner), pdoc.uid, requests]
         else:
             self.wants.pop(id(owner), None)
         self._dispatch()
+
+    def given_up(self, pdoc, key):
+        """Whether the page is one shown only as a stand-in. Reading its text, too, would never end."""
+        st = self.docs.get(pdoc.uid)
+        return st is not None and self._hopeless(st, pdoc, key)
+
+    def _stand_in(self, ref, pdoc, requests):
+        for key, scale, token in requests:
+            if not pdoc.doc.is_closed:
+                self._deliver(ref, token, stand_in(pdoc, key, scale))
+
+    def _hopeless(self, st, pdoc, key):
+        """Whether the page is one that stuck or crashed a helper, and can only be shown as a
+        stand-in. If its content has changed since, a helper is to try it again, from a fresh
+        snapshot, unless there is none that could."""
+        if key[2] not in st.stuck:
+            return False
+        if key not in st.judged:
+            st.judged[key] = content_mark(pdoc.doc, key[2]) in st.stuck[key[2]]
+        if st.judged[key] or not self._alive():
+            return True
+        if key in st.keymap:
+            return not (st.loaded or st.pending)
+        if st.skip == pdoc.generation:
+            return True
+        st.retry = True
+        if not st.timer.isActive():
+            st.timer.start(SNAPSHOT_DELAY)
+        return False
+
+    def _give_up(self, uid, key):
+        """The page with this key has stuck or crashed a helper: remember its content."""
+        st = self.docs.get(uid)
+        pdoc = st.ref() if st else None
+        if pdoc is None or pdoc.doc.is_closed:
+            return
+        try:
+            mark = content_mark(pdoc.doc, key[2])
+        except Exception:           # the page has gone since
+            return
+        st.stuck.setdefault(key[2], set()).add(mark)
+        st.judged.clear()
 
     def release(self, pdoc):
         """The document is closing: the helpers can let go of their copy, and nothing more
@@ -280,7 +377,9 @@ class Renderer(QObject):
         try:
             keys = [pdoc.key(i) for i in range(pdoc.page_count)]
             stale = sum(k not in st.keymap for k in keys)
-            if st.sid is not None and st.generation == pdoc.generation and stale < STALE_PAGES and not force:
+            retry, st.retry = st.retry, False
+            if (st.sid is not None and st.generation == pdoc.generation and stale < STALE_PAGES
+                    and not force and not retry):
                 return
             data = pdoc.doc.tobytes()
         except Exception:
@@ -298,7 +397,8 @@ class Renderer(QObject):
                 w.outbox.put(("drop", st.sid))
         st.generation = pdoc.generation
         st.loaded = set()
-        if not force:               # (a page that stuck a helper is not tried on its replacement)
+        st.judged = {}
+        if not force:               # (a page a helper couldn't draw is not tried on a replacement)
             st.failed = set()
         if len(data) > SNAPSHOT_MAX:
             st.sid, st.keymap, st.pending, st.skip = None, {}, set(), pdoc.generation
@@ -340,12 +440,23 @@ class Renderer(QObject):
                 self._deliver(job[1], job[2], msg[2])
         elif op == "gone":
             if not w.gone or w.connected:
+                stopped = w.gone            # by us, as the app closes (see stop)
                 w.gone, w.connected = True, False
                 w.outbox.put(None)
                 for st in self.docs.values():
                     st.loaded.discard(w)
                     st.pending.discard(w)
                 job, w.job = w.job, None
+                if job and not stopped:
+                    # It was ended for being stuck on this page (see _check), or the page
+                    # crashed it: the page is not tried again, here or by another helper.
+                    if job[4] is not None:
+                        self._give_up(job[3], job[4])
+                    if self.restarts < RESTARTS:
+                        self.restarts += 1
+                        self.workers.append(Worker(self))
+                        for uid in list(self.docs):         # the new helper needs its copy of each document
+                            self._refresh(uid, force=True)
                 if job:
                     self._deliver(job[1], job[2], None)
                 if not self._alive():       # no helpers left: everyone waiting is told to draw for themselves
@@ -380,21 +491,14 @@ class Renderer(QObject):
     def _check(self):
         """A helper that has had one page in hand for too long is stuck on it (a page MuPDF
         never finishes): without this, two such pages would leave every page not yet drawn
-        blank for good. The helper is ended and another started in its place, and that
-        page is drawn in the window's process from then on."""
+        blank for good. The helper is ended; when it has gone, another is started in its
+        place, and the page is shown as a stand-in from then on (see _handle)."""
         working = False
         for w in list(self.workers):
             if w.job is None or w.gone:
                 continue
             working = True
             if time.monotonic() - w.since > HANG:
-                if w.job[3] in self.docs:
-                    self.docs[w.job[3]].failed.add(w.job[4])
-                if self.restarts < RESTARTS:
-                    self.restarts += 1
-                    self.workers.append(Worker(self))
-                    for uid in list(self.docs):         # the new helper needs its copy of each document
-                        self._refresh(uid, force=True)
                 w.kill()
         if not working:
             self._watchdog.stop()
@@ -404,6 +508,7 @@ class Renderer(QObject):
         thumbnails', and of two views, the one that asked last. Requests that no helper
         can draw any more are handed back unanswered on the way."""
         refused, found = [], None
+        in_hand = {x.job[4] for x in self.workers if x.job and not x.gone}
         for oid, entry in sorted(self.wants.items(), key=lambda kv: (kv[1][0], -kv[1][1])):
             _, _, ref, uid, requests = entry
             owner, st = ref(), self.docs.get(uid)
@@ -412,7 +517,11 @@ class Renderer(QObject):
                 continue
             keep = []
             for n, (key, scale, token) in enumerate(requests):
-                if (st is None or key not in st.keymap or key in st.failed or not (st.loaded or st.pending)
+                if key in in_hand or (st is not None and st.retry and key[2] in st.stuck and key not in st.keymap):
+                    # Another helper is on this page already (it may be one that never ends,
+                    # and would take this one too), or a snapshot with it is on its way.
+                    keep.append((key, scale, token))
+                elif (st is None or key not in st.keymap or key in st.failed or not (st.loaded or st.pending)
                         or not self._alive()):
                     refused.append((ref, token))
                 elif w not in st.loaded:

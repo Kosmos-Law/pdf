@@ -50,7 +50,7 @@ the current user only and is safe to run again, e.g. after `git pull`.
 - `./install.sh --uninstall` removes the Menu entry, icon and command, keeping
   your settings (`~/.config/kosmospdf`) and the folder.
 
-Needs Python 3.10 or newer with the venv module (`sudo apt install python3-venv`).
+Needs Python 3.11 or newer with the venv module (`sudo apt install python3-venv`).
 
 At its first start, Kosmos PDF shows its terms of use (`kosmospdf/terms.txt`: no
 warranty, use at your own risk) and runs once they are accepted.
