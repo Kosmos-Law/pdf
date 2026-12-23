@@ -221,7 +221,9 @@ copies in `--folder`, or with `--in-place` the files themselves, renamed
 "Exhibit 1 - Contract.pdf" (`--naming keep` keeps their names). One of the two must be
 given. A file that already carries a label on its first page has it changed rather than
 doubled, so running it again in a new order renumbers the set; labels on later pages are
-left alone and listed in the result, and with `--in-place` a picture is kept beside its PDF. `--dry-run` prints what would be
+left alone and listed in the result, and with `--in-place` a picture is kept beside its PDF. With `--in-place`, a digitally
+signed file is refused unless `--replace-signed` is given (labelling ends the signature's validity), and a read-only file
+unless `--replace-read-only` is. `--dry-run` prints what would be
 done and changes nothing. Each command prints one JSON object; a mistake prints a plain
 message on standard error and exits with 1, leaving the files as they were.
 `kosmospdf label apply --help` has the rest.
