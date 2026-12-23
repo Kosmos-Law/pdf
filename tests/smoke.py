@@ -4227,7 +4227,9 @@ def _rp_printer(path=_rp_out):
 
 
 def _rp_accept(self):
-    assert printing._printer.outputFormat() == QPrinter.PdfFormat and printing._printer.outputFileName()
+    # With a real printer about (in the Flatpak, say), making the dialog turns the PDF printer into the
+    # system's; it still prints to the file it is given, and it is the file that keeps paper out of this.
+    assert printing._printer.outputFileName()
     return QPrintDialog.Accepted
 
 

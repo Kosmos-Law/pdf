@@ -4,6 +4,7 @@ labels print just as they look on screen."""
 import os
 import re
 import stat
+import sys
 import tempfile
 
 import pymupdf as fitz
@@ -198,7 +199,9 @@ def print_pages(p, doc, pages, progress=None):
         raise
     finally:
         ended = painter.end()
-    to_file = p.outputFileName() if p.outputFormat() == QPrinter.PdfFormat else ""
+    # A file the pages went to is a PDF here whatever format the printer says: with a printer installed,
+    # Qt's dialog turns a PDF printer into the system's, which on Linux still writes a PDF to the file named.
+    to_file = p.outputFileName() if p.outputFormat() == QPrinter.PdfFormat or sys.platform != "win32" else ""
     if not ended or (to_file and not complete(to_file)):
         call_off(p, before)
         raise OSError(NOT_WRITTEN)
